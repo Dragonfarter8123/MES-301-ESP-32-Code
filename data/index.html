@@ -46,6 +46,8 @@
     .measurements { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     .measure { border: 1px solid var(--line); padding: 12px; }
     #liftMeasure[hidden], #dragMeasure[hidden] { display: none; }
+    .measure[hidden] { display: none; }
+    #calibrationRows tr.selected { background: var(--wash); }
     .measure h3 { margin: 0 0 9px; font-size: 12px; text-transform: uppercase; }
     .force { font-size: 25px; font-weight: bold; }
     .raw { color: var(--muted); font-size: 12px; margin-top: 6px; }
@@ -241,7 +243,6 @@
             </div>
           </div>
           <div class="notice">Steady state requires both calibrated load-cell readings to stay within the configured force tolerance of their moving averages for the required duration. The tunnel settling delay runs first at every speed; then the sweep advances when steady state is reached or the per-speed timeout expires. A timeout does not indicate steady state.</div>
-          <div class="notice"><strong>Suggested first sweep:</strong> 21, 26, 31, and 36 mph (start 21, end 36, increment 5). These points stay within the supplied calibration range of 20.54–39.98 mph; 40 mph needs updated calibration. Use only speeds approved for your tunnel. Run Test is in simulation on this branch and does not command the fan.</div>
           <div class="message" id="setupMessage" role="status"></div>
         </div>
       </div>
@@ -251,13 +252,17 @@
       <div class="card">
         <h2>Real-Time Measurement <span class="muted" id="realtimeStatus">Waiting to connect</span></h2>
         <div class="body">
+          <div class="actions" aria-label="Visible real-time measurements">
+            <label><input id="realtimeShowLift" type="checkbox" checked onchange="updateRealtimeMeasurementVisibility()"> Show lift</label>
+            <label><input id="realtimeShowDrag" type="checkbox" checked onchange="updateRealtimeMeasurementVisibility()"> Show drag</label>
+          </div>
           <div class="measurements">
-            <div class="measure">
+            <div class="measure" id="realtimeLiftMeasure">
               <h3>Lift · ADS1115 A3</h3>
               <div class="force" id="realtimeLiftVolts">—</div>
               <div class="raw">Amplifier output · raw ADC counts: <span id="realtimeLiftCounts">—</span></div>
             </div>
-            <div class="measure">
+            <div class="measure" id="realtimeDragMeasure">
               <h3>Drag · ADS1115 A0</h3>
               <div class="force" id="realtimeDragVolts">—</div>
               <div class="raw">Amplifier output · raw ADC counts: <span id="realtimeDragCounts">—</span></div>
@@ -269,8 +274,8 @@
           <div class="muted">Vertical axis: raw amplifier output voltage (mV) · Horizontal axis: time</div>
           <div class="chart-wrap"><canvas id="realtimeChart" aria-label="Live lift and drag output voltage over the last 30 seconds"></canvas></div>
           <div class="legend">
-            <span>Lift voltage</span>
-            <span class="drag">Drag voltage</span>
+            <span id="realtimeLiftLegend">Lift voltage</span>
+            <span class="drag" id="realtimeDragLegend">Drag voltage</span>
           </div>
           <div class="message" id="realtimeDataStatus" role="status">Live readings start automatically while this tab is open.</div>
         </div>
@@ -303,13 +308,16 @@
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Known weight (g, editable)</th><th>Lift output (V)</th><th>Drag output (V)</th></tr></thead>
+              <thead><tr><th>Select</th><th>Known weight (g, editable)</th><th>Lift output (V)</th><th>Drag output (V)</th></tr></thead>
               <tbody id="calibrationRows"></tbody>
             </table>
           </div>
           <div class="actions" style="margin-top: 12px">
+            <button type="button" onclick="copyRealtimeToSelectedCalibrationRow()">Copy Current Lift/Drag Voltages to Selected Row</button>
             <button type="button" onclick="saveCalibration()">Save Calibration for Current Team</button>
             <button type="button" onclick="downloadCalibrationCSV()">Download Calibration CSV</button>
+            <button type="button" onclick="$('calibrationUpload').click()">Upload Calibration Sheet</button>
+            <input id="calibrationUpload" type="file" accept=".csv,text/csv" hidden onchange="uploadCalibrationCSV(this.files[0]); this.value = ''">
           </div>
           <div class="message" id="calibrationMessage" role="status"></div>
         </div>
@@ -378,6 +386,7 @@
     let realtimeActive = false;
     let realtimeSocket = null;
     let realtimeSocketWanted = false;
+    let latestRealtimeReadings = null;
     let realtimeReconnectTimer = null;
     let dashboardFullyLoaded = document.readyState === 'complete';
     let realtimeSamples = [];
@@ -413,7 +422,9 @@
       document.querySelectorAll('.nav button').forEach(button => button.classList.toggle('active', button.dataset.page === page));
       if (page === 'measurements') drawChart();
       if (page === 'dac-test') refreshDacTestStatus();
-      setRealtimeActive(page === 'realtime-measurement');
+      setRealtimeActive(
+        page === 'realtime-measurement' || page === 'calibration'
+      );
     }
 
     function toggleInternalTesting(enabled) {
@@ -500,6 +511,7 @@
       }
 
       disconnectRealtimeSocket();
+      latestRealtimeReadings = null;
     }
 
     function updateMeasurementVisibility() {
@@ -510,6 +522,16 @@
       $('liftLegend').hidden = !showLift;
       $('dragLegend').hidden = !showDrag;
       drawChart();
+    }
+
+    function updateRealtimeMeasurementVisibility() {
+      const showLift = $('realtimeShowLift').checked;
+      const showDrag = $('realtimeShowDrag').checked;
+      $('realtimeLiftMeasure').hidden = !showLift;
+      $('realtimeDragMeasure').hidden = !showDrag;
+      $('realtimeLiftLegend').hidden = !showLift;
+      $('realtimeDragLegend').hidden = !showDrag;
+      drawRealtimeChart();
     }
 
     function clearMeasurements() {
@@ -646,6 +668,7 @@
     function handleRealtimeInput(data) {
       if (!realtimeActive) return;
       if (!data.adsAvailable || !data.liftValid || !data.dragValid) {
+        latestRealtimeReadings = null;
         $('realtimeStatus').textContent = data.adsAvailable
           ? 'Waiting for valid ADS1115 readings'
           : 'ADS1115 disconnected';
@@ -656,6 +679,16 @@
         return;
       }
 
+      latestRealtimeReadings = {
+        liftVolts: Number(data.liftVolts),
+        dragVolts: Number(data.dragVolts)
+      };
+      if (!Number.isFinite(latestRealtimeReadings.liftVolts) ||
+          !Number.isFinite(latestRealtimeReadings.dragVolts)) {
+        latestRealtimeReadings = null;
+        $('realtimeDataStatus').textContent = 'The live voltage readings are invalid.';
+        return;
+      }
       $('realtimeStatus').textContent = 'ADS1115 connected · live WebSocket';
       $('realtimeLiftCounts').textContent = Number(data.liftRaw).toFixed(1);
       $('realtimeDragCounts').textContent = Number(data.dragRaw).toFixed(1);
@@ -709,11 +742,13 @@
       });
       socket.addEventListener('error', () => {
         if (realtimeSocket !== socket) return;
+        latestRealtimeReadings = null;
         $('realtimeStatus').textContent = 'Measurement WebSocket reconnecting…';
       });
       socket.addEventListener('close', () => {
         if (realtimeSocket !== socket) return;
         realtimeSocket = null;
+        latestRealtimeReadings = null;
         if (!realtimeSocketWanted) return;
         $('realtimeStatus').textContent = 'Measurement WebSocket reconnecting…';
         scheduleRealtimeReconnect();
@@ -989,6 +1024,18 @@
           : Number((start + increment * i).toFixed(6));
         const saved = savedPoints && savedPoints[i];
         const row = document.createElement('tr');
+        const selectCell = document.createElement('td');
+        const selectInput = document.createElement('input');
+        selectInput.type = 'radio';
+        selectInput.name = 'calibrationRow';
+        selectInput.checked = i === 0;
+        selectInput.setAttribute('aria-label', `Select calibration row ${i + 1}`);
+        selectInput.addEventListener('change', () => {
+          rows.querySelectorAll('tr').forEach(item => item.classList.remove('selected'));
+          row.classList.add('selected');
+        });
+        selectCell.appendChild(selectInput);
+        row.appendChild(selectCell);
         const weightCell = document.createElement('td');
         const weightInput = document.createElement('input');
         weightInput.type = 'number';
@@ -1013,8 +1060,144 @@
           row.appendChild(cell);
         });
         rows.appendChild(row);
+        if (i === 0) row.classList.add('selected');
       }
       $('calibrationMessage').textContent = 'Enter the measured lift and drag voltage at every listed weight.';
+    }
+
+    function copyRealtimeToSelectedCalibrationRow() {
+      if (!latestRealtimeReadings) {
+        $('calibrationMessage').textContent = 'Wait for valid live lift and drag readings before copying.';
+        return;
+      }
+      const selection = $('calibrationRows').querySelector('input[name="calibrationRow"]:checked');
+      if (!selection) {
+        $('calibrationMessage').textContent = 'Build or upload a calibration table and select a row first.';
+        return;
+      }
+      const voltages = selection.closest('tr').querySelectorAll('input[type="number"]');
+      voltages[1].value = latestRealtimeReadings.liftVolts.toFixed(6);
+      voltages[2].value = latestRealtimeReadings.dragVolts.toFixed(6);
+      $('calibrationMessage').textContent =
+        `Copied current lift and drag voltages to the selected ${voltages[0].value} g row.`;
+    }
+
+    function parseCalibrationCSV(text) {
+      const records = [];
+      let record = [];
+      let field = '';
+      let quoted = false;
+      for (let i = 0; i < text.length; i++) {
+        const character = text[i];
+        if (quoted) {
+          if (character === '"' && text[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else if (character === '"') {
+            quoted = false;
+          } else {
+            field += character;
+          }
+        } else if (character === '"' && field.length === 0) {
+          quoted = true;
+        } else if (character === ',') {
+          record.push(field);
+          field = '';
+        } else if (character === '\n' || character === '\r') {
+          if (character === '\r' && text[i + 1] === '\n') i++;
+          record.push(field);
+          if (record.some(value => value.trim() !== '')) records.push(record);
+          record = [];
+          field = '';
+        } else {
+          field += character;
+        }
+      }
+      if (quoted) throw new Error('The CSV contains an unclosed quoted field.');
+      record.push(field);
+      if (record.some(value => value.trim() !== '')) records.push(record);
+      if (records.length < 3) throw new Error('The CSV must include a header and at least two calibration rows.');
+
+      const headers = records[0].map(value =>
+        value.replace(/^\uFEFF/, '').trim().toLowerCase()
+      );
+      const weightIndex = headers.indexOf('weight_grams');
+      const liftIndex = headers.indexOf('lift_volts');
+      const dragIndex = headers.indexOf('drag_volts');
+      const objectIndex = headers.indexOf('test_object');
+      if (weightIndex < 0 || liftIndex < 0 || dragIndex < 0) {
+        throw new Error('CSV headers must include weight_grams, lift_volts, and drag_volts.');
+      }
+      const points = records.slice(1).map((values, index) => {
+        const numericValues = [values[weightIndex], values[liftIndex], values[dragIndex]];
+        if (numericValues.some(value => value === undefined || value.trim() === '')) {
+          throw new Error(`Calibration row ${index + 2} is missing a weight or voltage.`);
+        }
+        const point = {
+          weightGrams: Number(numericValues[0]),
+          liftVolts: Number(numericValues[1]),
+          dragVolts: Number(numericValues[2])
+        };
+        if (!Number.isFinite(point.weightGrams) ||
+            !Number.isFinite(point.liftVolts) ||
+            !Number.isFinite(point.dragVolts)) {
+          throw new Error(`Calibration row ${index + 2} contains an invalid number.`);
+        }
+        return point;
+      });
+      if (points.length > 51) throw new Error('A calibration sheet can contain at most 51 points.');
+      if (points[0].weightGrams > 0 ||
+          points[points.length - 1].weightGrams < 0) {
+        throw new Error('Calibration weights must be in ascending order and bracket zero.');
+      }
+      let liftIncreasing = points[1].liftVolts > points[0].liftVolts;
+      let dragIncreasing = points[1].dragVolts > points[0].dragVolts;
+      for (let i = 0; i < points.length; i++) {
+        const point = points[i];
+        if (Math.abs(point.liftVolts) > 10 || Math.abs(point.dragVolts) > 10 ||
+            (i > 0 &&
+             (point.weightGrams <= points[i - 1].weightGrams ||
+              (liftIncreasing
+                ? point.liftVolts <= points[i - 1].liftVolts
+                : point.liftVolts >= points[i - 1].liftVolts) ||
+              (dragIncreasing
+                ? point.dragVolts <= points[i - 1].dragVolts
+                : point.dragVolts >= points[i - 1].dragVolts)))) {
+          throw new Error('Weights must increase and both sensor voltages must be finite and strictly monotonic.');
+        }
+      }
+
+      const objectValues = objectIndex < 0
+        ? []
+        : [...new Set(records.slice(1).map(values =>
+          String(values[objectIndex] || '').trim()
+        ).filter(Boolean))];
+      if (objectValues.length > 1 ||
+          (objectValues.length === 1 &&
+           !['NACA 4424', 'NACA 6412'].includes(objectValues[0]))) {
+        throw new Error('The sheet must contain one supported test object.');
+      }
+      return { points, object: objectValues[0] || '' };
+    }
+
+    async function uploadCalibrationCSV(file) {
+      if (!file) return;
+      try {
+        if (file.size > 65536) throw new Error('Calibration CSV files must be 64 KB or smaller.');
+        const { points, object } = parseCalibrationCSV(await file.text());
+        if (object) {
+          $('calibrationObject').value = object;
+          $('object').value = object;
+        }
+        $('startWeight').value = points[0].weightGrams;
+        $('endWeight').value = points[points.length - 1].weightGrams;
+        $('incrementWeight').value = points[1].weightGrams - points[0].weightGrams;
+        buildCalibrationTable(points);
+        $('calibrationMessage').textContent =
+          `Loaded ${points.length} calibration points from ${file.name}. Review and save to apply them.`;
+      } catch (error) {
+        $('calibrationMessage').textContent = `Could not upload calibration sheet: ${error.message}`;
+      }
     }
 
     async function saveCalibration() {
@@ -1022,7 +1205,7 @@
         $('calibrationMessage').textContent = 'Create or select a team before saving calibration.';
         return;
       }
-      const inputs = Array.from($('calibrationRows').querySelectorAll('input'));
+      const inputs = Array.from($('calibrationRows').querySelectorAll('input[type="number"]'));
       if (inputs.length === 0 || !inputs.every(input => input.reportValidity())) {
         $('calibrationMessage').textContent = 'Build the table and enter every voltage value.';
         return;
@@ -1030,7 +1213,7 @@
       const points = [];
       const rows = Array.from($('calibrationRows').rows);
       rows.forEach(row => {
-        const fields = row.querySelectorAll('input');
+        const fields = row.querySelectorAll('input[type="number"]');
         points.push({
           weightGrams: Number(fields[0].value),
           liftVolts: Number(fields[1].value),
@@ -1227,7 +1410,9 @@
       const plotWidth = width - pad.left - pad.right;
       const plotHeight = height - pad.top - pad.bottom;
       const minimumTime = now - 30000;
-      const visibleChannels = ['lift', 'drag'];
+      const visibleChannels = [];
+      if ($('realtimeShowLift').checked) visibleChannels.push('lift');
+      if ($('realtimeShowDrag').checked) visibleChannels.push('drag');
       let minimum = Infinity;
       let maximum = -Infinity;
       realtimeSamples.forEach(sample => {
@@ -1275,6 +1460,14 @@
           gridX, height - 8);
       }
 
+      if (visibleChannels.length === 0) {
+        context.fillStyle = '#555';
+        context.textAlign = 'center';
+        context.fillText('Select lift or drag to show its trace',
+          pad.left + plotWidth / 2, pad.top + plotHeight / 2);
+        return;
+      }
+
       visibleChannels.forEach(channel => {
         context.strokeStyle = channelColors[channel];
         context.lineWidth = 2.5;
@@ -1301,6 +1494,7 @@
 
     updateSteadyStateToleranceUnit();
     updateMeasurementVisibility();
+    updateRealtimeMeasurementVisibility();
     window.addEventListener('load', () => {
       dashboardFullyLoaded = true;
       if (realtimeActive) connectRealtimeSocket();
