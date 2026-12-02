@@ -294,6 +294,23 @@
               <div class="raw">Amplifier output · raw ADC counts: <span id="realtimeDragCounts">—</span></div>
             </div>
           </div>
+          <div class="actions" style="margin-top: 16px">
+            <button type="button" id="realtimeAverageBtn" onclick="captureRealtimeAverage()">Capture 5-second average</button>
+            <span class="muted">Averages the live amplifier output voltage and ADC counts.</span>
+          </div>
+          <div class="measurements" aria-label="Five-second average readings">
+            <div class="measure">
+              <h3>Lift · 5-second average</h3>
+              <div class="force" id="realtimeLiftAverage">—</div>
+              <div class="raw">Average ADC counts: <span id="realtimeLiftAverageCounts">—</span></div>
+            </div>
+            <div class="measure">
+              <h3>Drag · 5-second average</h3>
+              <div class="force" id="realtimeDragAverage">—</div>
+              <div class="raw">Average ADC counts: <span id="realtimeDragAverageCounts">—</span></div>
+            </div>
+          </div>
+          <div class="message" id="realtimeAverageStatus" role="status" aria-live="polite">Start a capture when live readings are connected.</div>
           <h3>Live Output Voltage · Last 30 Seconds</h3>
           <div class="muted">The ADS1115 measures each amplifier output relative to common ground. The configured 10 V load-cell excitation is external and is not an ADC input.</div>
           <div class="notice">Amplifier outputs are reported below 1 V; meter-check output and common-mode levels against the ADS1115 input limits before connecting.</div>
@@ -414,6 +431,8 @@
     let dashboardFullyLoaded = document.readyState === 'complete';
     let realtimeSamples = [];
     let lastRealtimeSequence = null;
+    let realtimeAverageCapture = null;
+    let realtimeAverageTimer = null;
     let internalTestingVisible = false;
 
     function forceUnitToNewtons(unit) {
@@ -720,6 +739,7 @@
     function handleRealtimeInput(data) {
       if (!realtimeActive) return;
       if (!data.adsAvailable || !data.liftValid || !data.dragValid) {
+        cancelRealtimeAverageCapture('Capture cancelled because ADS1115 readings are unavailable.');
         $('realtimeStatus').textContent = data.adsAvailable
           ? 'Waiting for valid ADS1115 readings'
           : 'ADS1115 disconnected';
@@ -730,25 +750,121 @@
         return;
       }
 
+      const liftVolts = Number(data.liftVolts);
+      const dragVolts = Number(data.dragVolts);
+      const liftCounts = Number(data.liftRaw);
+      const dragCounts = Number(data.dragRaw);
+      if (![liftVolts, dragVolts, liftCounts, dragCounts].every(Number.isFinite)) {
+        cancelRealtimeAverageCapture('Capture cancelled because a sensor reading was invalid.');
+        $('realtimeDataStatus').textContent = 'The live sensor readings are invalid.';
+        return;
+      }
+
       $('realtimeStatus').textContent = 'ADS1115 connected · live WebSocket';
-      $('realtimeLiftCounts').textContent = Number(data.liftRaw).toFixed(1);
-      $('realtimeDragCounts').textContent = Number(data.dragRaw).toFixed(1);
+      $('realtimeLiftCounts').textContent = liftCounts.toFixed(1);
+      $('realtimeDragCounts').textContent = dragCounts.toFixed(1);
       $('realtimeLiftVolts').textContent =
-        `${(Number(data.liftVolts) * 1000).toFixed(2)} mV`;
+        `${(liftVolts * 1000).toFixed(2)} mV`;
       $('realtimeDragVolts').textContent =
-        `${(Number(data.dragVolts) * 1000).toFixed(2)} mV`;
+        `${(dragVolts * 1000).toFixed(2)} mV`;
       $('realtimeDataStatus').textContent =
         'Live ADS1115 readings are streaming over WebSocket; graph shows the last 30 seconds.';
       if (data.sequence !== lastRealtimeSequence) {
         lastRealtimeSequence = data.sequence;
-        realtimeSamples.push({
-          time: Date.now(),
-          lift: Number(data.liftVolts) * 1000,
-          drag: Number(data.dragVolts) * 1000
-        });
+        const time = Date.now();
+        realtimeSamples.push({ time, lift: liftVolts * 1000, drag: dragVolts * 1000 });
+        if (realtimeAverageCapture &&
+            time >= realtimeAverageCapture.startedAt &&
+            time <= realtimeAverageCapture.endsAt) {
+          const capture = realtimeAverageCapture;
+          capture.liftVoltsSum += liftVolts;
+          capture.dragVoltsSum += dragVolts;
+          capture.liftCountsSum += liftCounts;
+          capture.dragCountsSum += dragCounts;
+          capture.count++;
+          if (capture.firstSampleAt === null) capture.firstSampleAt = time;
+          capture.lastSampleAt = time;
+        }
       }
       trimRealtimeSamples(Date.now());
       drawRealtimeChart();
+    }
+
+    function captureRealtimeAverage() {
+      if (realtimeAverageCapture) return;
+      if (!realtimeActive || !realtimeSocket ||
+          realtimeSocket.readyState !== WebSocket.OPEN) {
+        $('realtimeAverageStatus').textContent =
+          'Connect to live ADS1115 readings before capturing an average.';
+        return;
+      }
+
+      const startedAt = Date.now();
+      realtimeAverageCapture = {
+        startedAt,
+        endsAt: startedAt + 5000,
+        liftVoltsSum: 0,
+        dragVoltsSum: 0,
+        liftCountsSum: 0,
+        dragCountsSum: 0,
+        count: 0,
+        firstSampleAt: null,
+        lastSampleAt: null
+      };
+      $('realtimeLiftAverage').textContent = 'Capturing…';
+      $('realtimeDragAverage').textContent = 'Capturing…';
+      $('realtimeLiftAverageCounts').textContent = '—';
+      $('realtimeDragAverageCounts').textContent = '—';
+      $('realtimeAverageBtn').disabled = true;
+      $('realtimeAverageBtn').textContent = 'Averaging…';
+      $('realtimeAverageStatus').textContent = 'Collecting live readings for 5 seconds…';
+      clearTimeout(realtimeAverageTimer);
+      realtimeAverageTimer = setTimeout(
+        () => finishRealtimeAverage(realtimeAverageCapture), 5000
+      );
+    }
+
+    function finishRealtimeAverage(capture) {
+      if (!capture || capture !== realtimeAverageCapture) return;
+      realtimeAverageCapture = null;
+      realtimeAverageTimer = null;
+      $('realtimeAverageBtn').disabled = false;
+      $('realtimeAverageBtn').textContent = 'Capture 5-second average';
+
+      if (capture.count < 10 ||
+          capture.firstSampleAt === null ||
+          capture.lastSampleAt - capture.firstSampleAt < 4000) {
+        $('realtimeLiftAverage').textContent = '—';
+        $('realtimeDragAverage').textContent = '—';
+        $('realtimeAverageStatus').textContent =
+          'Not enough continuous readings for a reliable average. Check the sensor connection and try again.';
+        return;
+      }
+
+      $('realtimeLiftAverage').textContent =
+        `${(capture.liftVoltsSum / capture.count * 1000).toFixed(3)} mV`;
+      $('realtimeDragAverage').textContent =
+        `${(capture.dragVoltsSum / capture.count * 1000).toFixed(3)} mV`;
+      $('realtimeLiftAverageCounts').textContent =
+        (capture.liftCountsSum / capture.count).toFixed(1);
+      $('realtimeDragAverageCounts').textContent =
+        (capture.dragCountsSum / capture.count).toFixed(1);
+      $('realtimeAverageStatus').textContent =
+        `Average of ${capture.count} paired readings collected over 5 seconds.`;
+    }
+
+    function cancelRealtimeAverageCapture(message) {
+      if (!realtimeAverageCapture) return;
+      clearTimeout(realtimeAverageTimer);
+      realtimeAverageTimer = null;
+      realtimeAverageCapture = null;
+      $('realtimeAverageBtn').disabled = false;
+      $('realtimeAverageBtn').textContent = 'Capture 5-second average';
+      $('realtimeLiftAverage').textContent = '—';
+      $('realtimeDragAverage').textContent = '—';
+      $('realtimeLiftAverageCounts').textContent = '—';
+      $('realtimeDragAverageCounts').textContent = '—';
+      $('realtimeAverageStatus').textContent = message;
     }
 
     function connectRealtimeSocket() {
@@ -783,11 +899,13 @@
       });
       socket.addEventListener('error', () => {
         if (realtimeSocket !== socket) return;
+        cancelRealtimeAverageCapture('Capture cancelled because the WebSocket disconnected.');
         $('realtimeStatus').textContent = 'Measurement WebSocket reconnecting…';
       });
       socket.addEventListener('close', () => {
         if (realtimeSocket !== socket) return;
         realtimeSocket = null;
+        cancelRealtimeAverageCapture('Capture cancelled because the WebSocket disconnected.');
         if (!realtimeSocketWanted) return;
         $('realtimeStatus').textContent = 'Measurement WebSocket reconnecting…';
         scheduleRealtimeReconnect();
@@ -804,6 +922,7 @@
       realtimeSocketWanted = false;
       clearTimeout(realtimeReconnectTimer);
       realtimeReconnectTimer = null;
+      cancelRealtimeAverageCapture('Capture cancelled because live measurements stopped.');
       const socket = realtimeSocket;
       realtimeSocket = null;
       if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
