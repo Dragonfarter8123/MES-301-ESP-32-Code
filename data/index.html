@@ -59,6 +59,10 @@
     .setpoint { margin-top: 16px; }
     .setpoint-value { font-weight: bold; }
     .notice { margin-top: 12px; padding: 10px; border: 1px solid var(--line); background: var(--wash); line-height: 1.5; }
+    .setup-details { margin-top: 14px; border: 1px solid var(--line); border-radius: 4px; background: var(--paper); }
+    .setup-details summary { padding: 12px 14px; font-weight: bold; cursor: pointer; }
+    .setup-details[open] summary { border-bottom: 1px solid var(--line); }
+    .details-body { padding: 14px; }
     .chart-wrap { height: 300px; margin-top: 8px; }
     .table-wrap { overflow-x: auto; margin-top: 12px; }
     table { width: 100%; border-collapse: collapse; min-width: 470px; }
@@ -69,6 +73,7 @@
     .legend span::before { content: ""; display: inline-block; width: 17px; height: 3px; margin: 0 5px 3px 0; background: var(--lift-series); }
     .legend .drag::before { background: var(--drag-series); }
     .message { min-height: 20px; margin-top: 10px; color: var(--muted); }
+    .message.error { color: #b91c1c; font-weight: bold; }
     .online { font-weight: bold; white-space: nowrap; }
     .footer { margin-top: 18px; color: var(--muted); font-size: 11px; }
     @media (max-width: 700px) {
@@ -175,7 +180,7 @@
       <div class="card">
         <h2>Test Setup</h2>
         <div class="body">
-          <div class="muted">Sensor chain: two load cells with configured external 10 V excitation; lift amplifier output to ADS1115 A3, drag amplifier output to A0, both referenced to common ground.</div>
+          <div class="muted">Select your team and set the wind-speed sweep. Use only speeds approved for your tunnel.</div>
           <div class="form-grid">
             <div>
               <label for="team">Team</label>
@@ -195,27 +200,6 @@
               <select id="units" onchange="updateSteadyStateToleranceUnit()"><option value="N">Newtons (N)</option><option value="lbf">Pounds-force (lbf)</option><option value="g">Grams-force (g)</option></select>
             </div>
           </div>
-          <div class="notice">
-            <strong>Amplifier correction for CSV:</strong> Enter each amplifier's configured gain and its measured output voltage at zero load. The CSV calculates the load-cell differential input relative to zero load as (amplifier output − zero-load offset) ÷ gain. Leave unknown values blank; the derived voltage will remain blank rather than be guessed. Lift offset is prefilled at 1.0 V as currently reported; verify it with the load cell unloaded before relying on corrected values.
-          </div>
-          <div class="form-grid two">
-            <div>
-              <label for="liftAmplifierGain">Lift amplifier gain (V/V)</label>
-              <input id="liftAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Enter measured/configured gain">
-            </div>
-            <div>
-              <label for="liftAmplifierOffset">Lift zero-load output offset (V)</label>
-              <input id="liftAmplifierOffset" type="number" min="-10" max="10" step="any" value="1.0">
-            </div>
-            <div>
-              <label for="dragAmplifierGain">Drag amplifier gain (V/V)</label>
-              <input id="dragAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Enter measured/configured gain">
-            </div>
-            <div>
-              <label for="dragAmplifierOffset">Drag zero-load output offset (V)</label>
-              <input id="dragAmplifierOffset" type="number" min="-10" max="10" step="any" placeholder="Enter measured zero-load output">
-            </div>
-          </div>
           <div class="form-grid" style="margin-top: 14px">
             <div>
               <label for="startSpeed">Starting windspeed (mph)</label>
@@ -230,40 +214,66 @@
               <input id="speedIncrement" type="number" min="0.5" max="20" value="5" step="0.5" required>
             </div>
           </div>
-          <div class="form-grid" style="margin-top: 14px">
-            <div>
-              <label for="stabilizationSeconds">Maximum time at each speed (seconds)</label>
-              <input id="stabilizationSeconds" type="number" min="1" max="3600" step="1" value="120" required>
-              <div class="muted">Advances sooner when steady state is reached; this is the per-speed timeout.</div>
+          <details class="setup-details" id="amplifierSettings">
+            <summary>Optional amplifier correction for CSV</summary>
+            <div class="details-body">
+              <div class="muted">Enter each amplifier's gain and measured output at zero load. CSV correction is (output − offset) ÷ gain. Unknown values stay blank. Verify the lift's prefilled 1.0 V offset with no load.</div>
+              <div class="form-grid two">
+                <div>
+                  <label for="liftAmplifierGain">Lift amplifier gain (V/V)</label>
+                  <input id="liftAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Optional">
+                </div>
+                <div>
+                  <label for="liftAmplifierOffset">Lift zero-load output offset (V)</label>
+                  <input id="liftAmplifierOffset" type="number" min="-10" max="10" step="any" value="1.0">
+                </div>
+                <div>
+                  <label for="dragAmplifierGain">Drag amplifier gain (V/V)</label>
+                  <input id="dragAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Optional">
+                </div>
+                <div>
+                  <label for="dragAmplifierOffset">Drag zero-load output offset (V)</label>
+                  <input id="dragAmplifierOffset" type="number" min="-10" max="10" step="any" placeholder="Optional">
+                </div>
+              </div>
             </div>
-            <div>
-              <label for="tunnelSettleSeconds">Tunnel speed settling time (seconds)</label>
-              <input id="tunnelSettleSeconds" type="number" min="0" max="3600" step="1" value="5" required>
-              <div class="muted">Steady-state checking and speed changes are paused until this time expires after each speed change.</div>
+          </details>
+          <details class="setup-details" id="advancedSettings">
+            <summary>Advanced timing and data quality</summary>
+            <div class="details-body">
+              <div class="form-grid">
+                <div>
+                  <label for="stabilizationSeconds">Maximum time at each speed (seconds)</label>
+                  <input id="stabilizationSeconds" type="number" min="1" max="3600" step="1" value="120" required>
+                </div>
+                <div>
+                  <label for="tunnelSettleSeconds">Tunnel settling time (seconds)</label>
+                  <input id="tunnelSettleSeconds" type="number" min="0" max="3600" step="1" value="5" required>
+                </div>
+                <div>
+                  <label for="sampleRate">Logging sample rate (Hz)</label>
+                  <input id="sampleRate" type="number" min="1" max="50" step="1" value="20" required>
+                </div>
+              </div>
+              <div class="form-grid" style="margin-top: 14px">
+                <div>
+                  <label for="steadyStateError">Steady-state tolerance (<span id="steadyStateToleranceUnit">N</span>)</label>
+                  <input id="steadyStateError" type="number" min="0.001" max="100" step="any" value="0.05" required>
+                </div>
+                <div>
+                  <label for="movingAverageWindow">Moving-average window (seconds)</label>
+                  <input id="movingAverageWindow" type="number" min="0.1" max="10" step="0.1" value="5" required>
+                </div>
+                <div>
+                  <label for="steadyStateHold">Required steady duration (seconds)</label>
+                  <input id="steadyStateHold" type="number" min="1" max="3600" step="1" value="10" required>
+                </div>
+              </div>
+              <div class="notice">After each speed change, the tunnel settles first. The sweep then advances when calibrated readings stay within tolerance for the required duration, or when the per-speed timeout expires.</div>
             </div>
-            <div>
-              <label for="sampleRate">Logging sample rate</label>
-              <input id="sampleRate" type="number" min="1" max="50" step="1" value="20" required aria-label="Logging sample rate in hertz">
-              <div class="muted">Enter 1–50 samples per second.</div>
-            </div>
-          </div>
-          <div class="form-grid" style="margin-top: 14px">
-            <div>
-              <label for="steadyStateError">Steady-state error tolerance (<span id="steadyStateToleranceUnit">N</span>)</label>
-              <input id="steadyStateError" type="number" min="0.001" max="100" step="any" value="0.05" required>
-            </div>
-            <div>
-              <label for="movingAverageWindow">Moving-average window (seconds)</label>
-              <input id="movingAverageWindow" type="number" min="0.1" max="10" step="0.1" value="5" required>
-            </div>
-            <div>
-              <label for="steadyStateHold">Required steady duration (seconds)</label>
-              <input id="steadyStateHold" type="number" min="1" max="3600" step="1" value="10" required>
-            </div>
-          </div>
-          <div class="notice">Steady state requires both calibrated load-cell readings to stay within the configured force tolerance of their moving averages for the required duration. The tunnel settling delay runs first at every speed; then the sweep advances when steady state is reached or the per-speed timeout expires. A timeout does not indicate steady state.</div>
-          <div class="notice"><strong>Suggested first sweep:</strong> 21, 26, 31, and 36 mph (start 21, end 36, increment 5). These points stay within the supplied calibration range of 20.54–39.98 mph; 40 mph needs updated calibration. Use only speeds approved for your tunnel. Run Test is in simulation on this branch and does not command the fan.</div>
-          <div class="message" id="setupMessage" role="status"></div>
+          </details>
+          <div class="notice"><strong>Simulation mode:</strong> Start Test does not command the fan. The default 21–36 mph sweep is within the supplied calibration range; use only approved tunnel speeds.</div>
+          <div class="message" id="setupMessage" role="status" aria-live="polite"></div>
         </div>
       </div>
     </section>
@@ -387,6 +397,7 @@
       };
     })();
     let running = false;
+    let startingTest = false;
     let calibrationLoaded = false;
     let samples = [];
     let lastSequence = null;
@@ -435,6 +446,17 @@
       if (page === 'measurements') drawChart();
       if (page === 'dac-test') refreshDacTestStatus();
       setRealtimeActive(page === 'realtime-measurement');
+    }
+
+    function setSetupMessage(message, isError = false) {
+      const element = $('setupMessage');
+      element.textContent = message;
+      element.classList.toggle('error', isError);
+    }
+
+    function showSetupError(message) {
+      setSetupMessage(message, true);
+      showPage('setup');
     }
 
     function toggleInternalTesting(enabled) {
@@ -558,7 +580,8 @@
     function setRunning(next) {
       if (!running && next) clearMeasurements();
       running = next;
-      $('startBtn').disabled = running;
+      $('startBtn').disabled = running || startingTest;
+      $('startBtn').textContent = running ? 'Test Running' : startingTest ? 'Starting…' : 'Start Test';
       $('stopBtn').disabled = !running;
       const completed = !running && samples.length > 0;
       $('testState').textContent = running ? 'Running' : completed ? 'Complete' : 'No active test';
@@ -588,27 +611,41 @@
     }
 
     async function startTest() {
-      if (!$('team').value || !$('startSpeed').reportValidity() ||
-          !$('endSpeed').reportValidity() || !$('speedIncrement').reportValidity() ||
-          !$('stabilizationSeconds').reportValidity() ||
-          !$('tunnelSettleSeconds').reportValidity() ||
-          !$('steadyStateError').reportValidity() ||
-          !$('movingAverageWindow').reportValidity() ||
-          !$('steadyStateHold').reportValidity() ||
-          !$('sampleRate').reportValidity() ||
-          !$('liftAmplifierGain').reportValidity() ||
-          !$('liftAmplifierOffset').reportValidity() ||
-          !$('dragAmplifierGain').reportValidity() ||
-          !$('dragAmplifierOffset').reportValidity()) {
-        $('setupMessage').textContent = 'Create or select a team and enter valid sweep and amplifier settings.';
+      if (running || startingTest) return;
+      if (!$('team').value) {
+        showSetupError('Choose or create a team before starting the test.');
+        $('team').focus();
+        return;
+      }
+      const fields = [
+        'startSpeed', 'endSpeed', 'speedIncrement',
+        'stabilizationSeconds', 'tunnelSettleSeconds', 'steadyStateError',
+        'movingAverageWindow', 'steadyStateHold', 'sampleRate',
+        'liftAmplifierGain', 'liftAmplifierOffset',
+        'dragAmplifierGain', 'dragAmplifierOffset'
+      ].map($);
+      const invalidField = fields.find(field => !field.validity.valid);
+      if (invalidField) {
+        showPage('setup');
+        if ($('advancedSettings').contains(invalidField)) {
+          $('advancedSettings').open = true;
+        }
+        if ($('amplifierSettings').contains(invalidField)) {
+          $('amplifierSettings').open = true;
+        }
+        invalidField.reportValidity();
+        setSetupMessage('Please correct the highlighted setting before starting.', true);
         return;
       }
       if (Number($('steadyStateHold').value) +
           Number($('tunnelSettleSeconds').value) >
           Number($('stabilizationSeconds').value)) {
+        showPage('setup');
+        $('advancedSettings').open = true;
         $('steadyStateHold').setCustomValidity('Tunnel settling time plus required steady duration must not exceed the per-speed timeout.');
         $('steadyStateHold').reportValidity();
         $('steadyStateHold').setCustomValidity('');
+        setSetupMessage('The steady duration plus settling time must fit within the maximum time at each speed.', true);
         return;
       }
       if (hasUndownloadedTest &&
@@ -616,6 +653,9 @@
         showPage('measurements');
         return;
       }
+      startingTest = true;
+      $('startBtn').disabled = true;
+      $('startBtn').textContent = 'Starting…';
       const body = {
         team: $('team').value,
         object: $('object').value,
@@ -647,11 +687,16 @@
         setRunning(true);
         hasUndownloadedTest = true;
         connectMeasurementSocket();
-        $('setupMessage').textContent = result.controlMode === 'hardware'
-          ? 'Test started; DAC command sent, but physical output voltage is not measured.'
-          : 'Test started in simulation mode; no physical fan command was sent.';
+        showPage('measurements');
+        $('steadyStateTestStatus').textContent = result.controlMode === 'hardware'
+          ? 'Test started; hardware output is commanded but not measured.'
+          : 'Test started in simulation; the fan is not being commanded.';
       } catch (error) {
-        $('setupMessage').textContent = `Could not start test: ${error.message}`;
+        showSetupError(`Could not start test: ${error.message}`);
+      } finally {
+        startingTest = false;
+        $('startBtn').disabled = running;
+        $('startBtn').textContent = running ? 'Test Running' : 'Start Test';
       }
     }
 
