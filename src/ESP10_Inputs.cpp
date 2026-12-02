@@ -22,6 +22,11 @@ uint32_t lastBeginAttemptAt = 0;
 enum class ConversionState { WaitingToStart, WaitingForLift, WaitingForDrag };
 ConversionState conversionState = ConversionState::WaitingToStart;
 
+static_assert(Config::LiftSingleEndedChannel < 4,
+              "Lift ADS1115 channel must be between A0 and A3");
+static_assert(Config::DragSingleEndedChannel < 4,
+              "Drag ADS1115 channel must be between A0 and A3");
+
 void setAdsError(const char *message) {
   portENTER_CRITICAL(&inputStatusMux);
   strncpy(adsError, message, sizeof(adsError) - 1);
@@ -37,15 +42,13 @@ void setAdsConnected(bool connected) {
 
 uint16_t liftMux() {
   return Config::UseSingleEndedInputs
-             ? static_cast<uint16_t>(ADS1X15_REG_CONFIG_MUX_SINGLE_0 +
-                                     Config::LiftSingleEndedChannel)
+             ? MUX_BY_CHANNEL[Config::LiftSingleEndedChannel]
              : ADS1X15_REG_CONFIG_MUX_DIFF_0_1;
 }
 
 uint16_t dragMux() {
   return Config::UseSingleEndedInputs
-             ? static_cast<uint16_t>(ADS1X15_REG_CONFIG_MUX_SINGLE_0 +
-                                     Config::DragSingleEndedChannel)
+             ? MUX_BY_CHANNEL[Config::DragSingleEndedChannel]
              : ADS1X15_REG_CONFIG_MUX_DIFF_2_3;
 }
 

@@ -1,9 +1,10 @@
 # MES 301 Wind Tunnel
 
 ESP32-WROOM-32 firmware and a SPIFFS-hosted dashboard for two ESP-10 load
-cells. Each load cell uses a separate AD623 amplifier; the lift amplifier
-output is read single-ended on ADS1115 A3 and the drag output on A0. Both
-amplifier outputs are referenced to common ground.
+cells. Each load cell uses a separate instrumentation amplifier; the lift
+amplifier output is read single-ended on ADS1115 A3 and the drag output on A0.
+Both amplifier outputs are referenced to common ground. Verify each installed
+amplifier's model, gain, and zero-load output offset against the hardware.
 
 ## Files and settings
 
@@ -38,12 +39,12 @@ external bridge supply; it is not measured by the ADS1115 and must never be
 connected to an ADS1115 or ESP32 input. The CSV records this configured
 excitation value as setup metadata, not as a measured voltage.
 
-**Check analog voltage compatibility before connecting the AD623 outputs.**
+**Check analog voltage compatibility before connecting amplifier outputs.**
 Although `GAIN_ONE` selects a ±4.096 V full-scale range, it does not change the
 ADS1115's supply or input-pin limits. The ADS1115 is powered from 3.3 V, so
 verify that each amplifier's output and common-mode voltage are valid for that
 device before connection. The amplifier output range is reported to be below
-1 V, but must be confirmed with a meter. The AD623 supply rails, gain, and
+1 V, but must be confirmed with a meter. The amplifier supply rails, gain, and
 reference also need to be verified against the actual hardware.
 
 Create teams in the dashboard; team names and the selected team are saved in
@@ -103,7 +104,15 @@ Test CSV downloads use one header and one row per sample. Each row repeats
 test setup values and includes raw and filtered ADC counts, raw and filtered
 amplifier-output voltages, calibrated lift/drag force in Newtons (blank when
 calibration is unavailable), display units, configured excitation, channels,
-and commanded speed setpoint. It does not claim a measured airflow speed.
+and commanded speed setpoint. Test Setup also accepts each amplifier's gain
+and measured zero-load output offset. When both values are provided, the CSV
+includes unfiltered and filtered load-cell differential input voltage relative
+to zero load, calculated as `(amplifier output - zero-load output offset) /
+gain`; it also records the gain and offset used. If either value is unknown,
+the derived voltage is left blank rather than estimated. This is a CSV with
+columns, not a multi-sheet Excel workbook. The derived voltage represents the
+load-cell bridge signal change from its zero-load baseline, not an absolute
+voltage from either bridge leg. It does not claim a measured airflow speed.
 `run_complete` and `sample_buffer_truncated` flag an in-progress export or
 data exceeding the in-memory sample limit. Starting another test before
 downloading the previous test's CSV prompts for confirmation because starting

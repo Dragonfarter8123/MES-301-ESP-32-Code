@@ -31,6 +31,10 @@ struct TestSettings {
   uint16_t movingAverageWindowMs = Config::DefaultMovingAverageWindowMs;
   uint32_t steadyStateHoldSeconds = Config::DefaultSteadyStateHoldSeconds;
   uint16_t sampleRateHz = 20;
+  float liftAmplifierGain = NAN;
+  float liftAmplifierOffset = NAN;
+  float dragAmplifierGain = NAN;
+  float dragAmplifierOffset = NAN;
   String team;
   String airfoil = "NACA 4424";
   String units = "N";
@@ -628,6 +632,22 @@ void addTunnelStatus(JsonDocument &response) {
                             : "No physical wind-tunnel command is active; windspeed is shown as the calibrated estimate.";
 }
 
+bool readOptionalFloat(JsonDocument &document, const char *key,
+                      float &result) {
+ const JsonVariant value = document[key];
+ if (value.isNull()) {
+   result = NAN;
+   return true;
+ }
+ if (!value.is<const char *>()) {
+   return false;
+ }
+ const char *text = value.as<const char *>();
+ char *end = nullptr;
+ result = strtof(text, &end);
+ return end != text && *end == '\0' && isfinite(result);
+}
+
 bool validStartSettings(JsonDocument &document, TestSettings &result) {
   const char *team = document["team"] | "";
   const char *airfoil = document["object"] | "";
@@ -643,6 +663,16 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
   const float steadyStateHoldInput =
       document["steadyStateHoldSeconds"] | NAN;
   const float sampleRateInput = document["sampleRate"] | 0.0f;
+  if (!readOptionalFloat(document, "liftAmplifierGain",
+                         result.liftAmplifierGain) ||
+      !readOptionalFloat(document, "liftAmplifierOffset",
+                         result.liftAmplifierOffset) ||
+      !readOptionalFloat(document, "dragAmplifierGain",
+                         result.dragAmplifierGain) ||
+      !readOptionalFloat(document, "dragAmplifierOffset",
+                         result.dragAmplifierOffset)) {
+    return false;
+  }
 
   if (team[0] == '\0' || strlen(team) > MaxTeamNameLength ||
       !isfinite(startSpeed) || !isfinite(endSpeed) ||
@@ -696,6 +726,20 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
   if (!isfinite(sampleRateInput) || sampleRateInput < 1.0f ||
       sampleRateInput > Config::MaxLoggingSampleRateHz ||
       floorf(sampleRateInput) != sampleRateInput) {
+    return false;
+  }
+  if ((isfinite(result.liftAmplifierGain) &&
+       (result.liftAmplifierGain < 1.0f ||
+        result.liftAmplifierGain > 10000.0f)) ||
+      (isfinite(result.dragAmplifierGain) &&
+       (result.dragAmplifierGain < 1.0f ||
+        result.dragAmplifierGain > 10000.0f)) ||
+      (isfinite(result.liftAmplifierOffset) &&
+       (result.liftAmplifierOffset < -10.0f ||
+        result.liftAmplifierOffset > 10.0f)) ||
+      (isfinite(result.dragAmplifierOffset) &&
+       (result.dragAmplifierOffset < -10.0f ||
+        result.dragAmplifierOffset > 10.0f))) {
     return false;
   }
 
@@ -1344,6 +1388,15 @@ String csvEscapeField(const String &value) {
   return escaped;
 }
 
+float loadCellInputDeltaVolts(float amplifierOutputVolts, float gain,
+                              float zeroLoadOutputOffset) {
+  if (!isfinite(amplifierOutputVolts) || !isfinite(gain) || gain < 1.0f ||
+      !isfinite(zeroLoadOutputOffset)) {
+    return NAN;
+  }
+  return (amplifierOutputVolts - zeroLoadOutputOffset) / gain;
+}
+
 void handleExport(AsyncWebServerRequest *request) {
   std::shared_ptr<CsvStreamState> stream =
       std::make_shared<CsvStreamState>();
@@ -1365,10 +1418,16 @@ void handleExport(AsyncWebServerRequest *request) {
       "max_time_per_speed_seconds,tunnel_settling_seconds,"
       "steady_state_tolerance_n,moving_average_window_ms,"
       "required_steady_state_seconds,logging_sample_rate_hz,"
+      "lift_amplifier_gain_v_per_v,drag_amplifier_gain_v_per_v,"
+      "lift_zero_load_output_offset_v,drag_zero_load_output_offset_v,"
       "lift_adc_raw_counts,drag_adc_raw_counts,"
       "lift_amplifier_output_raw_v,drag_amplifier_output_raw_v,"
       "lift_adc_filtered_counts,drag_adc_filtered_counts,"
       "lift_amplifier_output_filtered_v,drag_amplifier_output_filtered_v,"
+      "lift_load_cell_input_delta_unfiltered_v,"
+      "drag_load_cell_input_delta_unfiltered_v,"
+      "lift_load_cell_input_delta_filtered_v,"
+      "drag_load_cell_input_delta_filtered_v,"
       "lift_force_newtons,drag_force_newtons,calibration_loaded,"
       "setpoint_speed_mph,run_complete,sample_buffer_truncated\r\n";
 
@@ -1383,10 +1442,28 @@ void handleExport(AsyncWebServerRequest *request) {
             }
             const TestSample &sample = stream->samples[stream->nextSample++];
             const TestSettings &test = stream->settings;
+            const float liftInputDeltaRaw = loadCellInputDeltaVolts(
+                sample.liftAdcVolts, test.liftAmplifierGain,
+                test.liftAmplifierOffset);
+            const float dragInputDeltaRaw = loadCellInputDeltaVolts(
+                sample.dragAdcVolts, test.dragAmplifierGain,
+                test.dragAmplifierOffset);
+            const float liftInputDeltaFiltered = loadCellInputDeltaVolts(
+                sample.liftFilteredVolts, test.liftAmplifierGain,
+                test.liftAmplifierOffset);
+            const float dragInputDeltaFiltered = loadCellInputDeltaVolts(
+                sample.dragFilteredVolts, test.dragAmplifierGain,
+                test.dragAmplifierOffset);
             stream->pending = String(sample.elapsedMs);
             auto appendValue = [&stream](const String &value) {
               stream->pending += ',';
               stream->pending += value;
+            };
+            auto appendOptionalValue = [&stream](float value) {
+              stream->pending += ',';
+              if (isfinite(value)) {
+                stream->pending += String(value, 9);
+              }
             };
             auto appendText = [&stream](const String &value) {
               stream->pending += ',';
@@ -1409,6 +1486,10 @@ void handleExport(AsyncWebServerRequest *request) {
             appendValue(String(test.movingAverageWindowMs));
             appendValue(String(test.steadyStateHoldSeconds));
             appendValue(String(test.sampleRateHz));
+            appendOptionalValue(test.liftAmplifierGain);
+            appendOptionalValue(test.dragAmplifierGain);
+            appendOptionalValue(test.liftAmplifierOffset);
+            appendOptionalValue(test.dragAmplifierOffset);
             appendValue(String(sample.liftAdcRaw, 2));
             appendValue(String(sample.dragAdcRaw, 2));
             appendValue(String(sample.liftAdcVolts, 6));
@@ -1417,6 +1498,10 @@ void handleExport(AsyncWebServerRequest *request) {
             appendValue(String(sample.dragFilteredCounts, 2));
             appendValue(String(sample.liftFilteredVolts, 6));
             appendValue(String(sample.dragFilteredVolts, 6));
+            appendOptionalValue(liftInputDeltaRaw);
+            appendOptionalValue(dragInputDeltaRaw);
+            appendOptionalValue(liftInputDeltaFiltered);
+            appendOptionalValue(dragInputDeltaFiltered);
             if (sample.calibrationLoaded) {
               appendValue(String(sample.liftNewtons, 6));
               appendValue(String(sample.dragNewtons, 6));

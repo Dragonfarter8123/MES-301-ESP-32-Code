@@ -195,6 +195,27 @@
               <select id="units" onchange="updateSteadyStateToleranceUnit()"><option value="N">Newtons (N)</option><option value="lbf">Pounds-force (lbf)</option><option value="g">Grams-force (g)</option></select>
             </div>
           </div>
+          <div class="notice">
+            <strong>Amplifier correction for CSV:</strong> Enter each amplifier's configured gain and its measured output voltage at zero load. The CSV calculates the load-cell differential input relative to zero load as (amplifier output − zero-load offset) ÷ gain. Leave unknown values blank; the derived voltage will remain blank rather than be guessed. Lift offset is prefilled at 1.0 V as currently reported; verify it with the load cell unloaded before relying on corrected values.
+          </div>
+          <div class="form-grid two">
+            <div>
+              <label for="liftAmplifierGain">Lift amplifier gain (V/V)</label>
+              <input id="liftAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Enter measured/configured gain">
+            </div>
+            <div>
+              <label for="liftAmplifierOffset">Lift zero-load output offset (V)</label>
+              <input id="liftAmplifierOffset" type="number" min="-10" max="10" step="any" value="1.0">
+            </div>
+            <div>
+              <label for="dragAmplifierGain">Drag amplifier gain (V/V)</label>
+              <input id="dragAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Enter measured/configured gain">
+            </div>
+            <div>
+              <label for="dragAmplifierOffset">Drag zero-load output offset (V)</label>
+              <input id="dragAmplifierOffset" type="number" min="-10" max="10" step="any" placeholder="Enter measured zero-load output">
+            </div>
+          </div>
           <div class="form-grid" style="margin-top: 14px">
             <div>
               <label for="startSpeed">Starting windspeed (mph)</label>
@@ -574,8 +595,12 @@
           !$('steadyStateError').reportValidity() ||
           !$('movingAverageWindow').reportValidity() ||
           !$('steadyStateHold').reportValidity() ||
-          !$('sampleRate').reportValidity()) {
-        $('setupMessage').textContent = 'Create or select a team and enter valid sweep settings.';
+          !$('sampleRate').reportValidity() ||
+          !$('liftAmplifierGain').reportValidity() ||
+          !$('liftAmplifierOffset').reportValidity() ||
+          !$('dragAmplifierGain').reportValidity() ||
+          !$('dragAmplifierOffset').reportValidity()) {
+        $('setupMessage').textContent = 'Create or select a team and enter valid sweep and amplifier settings.';
         return;
       }
       if (Number($('steadyStateHold').value) +
@@ -605,7 +630,11 @@
           forceUnitToNewtons($('units').value),
         movingAverageWindowMs: Math.round(Number($('movingAverageWindow').value) * 1000),
         steadyStateHoldSeconds: Number($('steadyStateHold').value),
-        sampleRate: Number($('sampleRate').value)
+        sampleRate: Number($('sampleRate').value),
+        liftAmplifierGain: $('liftAmplifierGain').value || null,
+        liftAmplifierOffset: $('liftAmplifierOffset').value || null,
+        dragAmplifierGain: $('dragAmplifierGain').value || null,
+        dragAmplifierOffset: $('dragAmplifierOffset').value || null
       };
       try {
         testStateRevision++;
