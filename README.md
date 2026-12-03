@@ -23,8 +23,8 @@ status, see [PROJECT_SUMMARY.md](./PROJECT_SUMMARY.md).
 - `data/index.html` is the dashboard uploaded to SPIFFS.
 - `include/Config.h` holds hardware, sampling, calibration, speed-range, and
   stabilization settings.
-- `include/AmplifierCalibration.h` holds hardcoded amplifier input-to-ADC
-  transfer curves used by cascaded calibration.
+- `include/AmplifierCalibration.h` defines amplifier divider and sweep
+  settings; measured amplifier curves are stored in SPIFFS.
 
 Create `include/WiFiSecrets.h` locally (it is ignored by Git):
 
@@ -61,12 +61,10 @@ supports two methods:
   known load. A single curve converts system output voltage directly to force.
   Existing saved calibration data remains in this mode.
 - **Load cell + amplifier curves:** Enter the load-cell voltage measured
-  before amplification at each known load. The hardcoded
-  `include/AmplifierCalibration.h` curves map amplifier input voltage to ADC
-  output voltage; measurement reverses that mapping first, then applies the
-  team/object load-cell curve to calculate force. The header now contains the
-  supplied lift/drag measurements; update those hardcoded points only when new
-  amplifier calibration measurements are taken.
+  before amplification at each known load. The saved lift/drag amplifier
+  curves map amplifier input voltage to ADC output voltage; measurement
+  reverses that mapping first, then applies the team/object load-cell curve to
+  calculate force.
 
 Select a team and object, then enter a known weight range that brackets zero.
 Voltages must be strictly monotonic for each sensor. With three or more
@@ -75,14 +73,25 @@ with two points, or when a quadratic fit would reverse direction, it uses a
 linear least-squares fit. It estimates the zero-load voltage and balances the
 force output before converting grams to Newtons. The load-cell curve is
 evaluated beyond its measured voltage points instead of imposing a runtime
-range cutoff. Amplifier curves are checked for finite, strictly monotonic
-points and fit with linear least squares. The firmware calculates the slope
-and offset from amplifier input-to-output voltage points, then inverts that
-line against the live ADS1115 output voltage to recover the input voltage.
+range cutoff. Amplifier curves are acquired from the Internal Testing >
+Amplifier Calibration tab. With the H-6910 and tunnel hardware disconnected,
+the sweep commands 0–10 V from the DAC in 1 V steps, waits two seconds at each
+point, then averages two seconds of distinct valid ADS1115 lift/drag readings.
+Each point requires at least five valid paired readings. The sweep attempts to
+return the DAC to 0 V on completion, cancellation, or error, reports cleanup
+failures, and only applies a complete valid sweep.
+The amplifier input voltage is calculated from the 266.85 kΩ / 0.9852 kΩ
+divider, and the averaged ADS1115 voltage is stored as the measured amplifier
+output. Both channels must produce a positive linear fit. Calibration is saved
+separately in SPIFFS as `/amplifier_calibration.json` and is used by cascaded
+force conversion after restart. Filesystem uploads can erase SPIFFS
+calibration data, so preserve it before using `uploadfs`. The firmware fits a
+line to the amplifier input/output voltage points, then inverts its slope and
+offset against the live ADS1115 output to recover the input voltage.
 The Real-Time Measurement page displays this inferred amplifier input voltage
 alongside calibrated force. The line extends beyond measured amplifier
 outputs; extrapolated force is less reliable than interpolation, so validate
-it with known loads. The supplied amplifier points have an R-squared near 1.
+it with known loads.
 Calibration only describes the data supplied by the operator; validate the
 sensor, loads, and units physically. Existing team-only calibration records
 are preserved under the default object, NACA 4424, and Standard mode because

@@ -106,6 +106,7 @@
       <button data-page="realtime-measurement" onclick="showPage('realtime-measurement')">Real-Time Measurement</button>
       <button data-page="calibration" onclick="showPage('calibration')">Calibration</button>
       <button id="dacTestTab" data-page="dac-test" onclick="showPage('dac-test')" hidden>DAC Test</button>
+      <button id="amplifierCalibrationTab" data-page="amplifier-calibration" onclick="showPage('amplifier-calibration')" hidden>Amplifier Calibration</button>
     </nav>
 
     <section class="page active" id="overview">
@@ -442,8 +443,8 @@
           <div class="form-grid two">
             <div>
               <label for="dacTestVoltage">VOUT0 command (volts)</label>
-              <input id="dacTestVoltage" type="number" min="0" max="10" step="0.1" value="0" required>
-              <div class="muted">DFR0971 output range: 0–10 V.</div>
+              <input id="dacTestVoltage" type="number" min="0" max="10" step="0.001" value="0" required>
+              <div class="muted">DFR0971 output range: 0–10 V · 1 mV increments (0.001 V).</div>
             </div>
             <div>
               <label>DAC status</label>
@@ -460,6 +461,41 @@
         </div>
       </div>
     </section>
+
+    <section class="page" id="amplifier-calibration">
+      <div class="card">
+        <h2>Amplifier Calibration</h2>
+        <div class="body">
+          <div class="notice">
+            <strong>Bench procedure — disconnect the H-6910 and all tunnel hardware.</strong>
+            Wire DAC VOUT0 through a 266.85 kΩ series resistor to a divider node;
+            connect 0.9852 kΩ from that node to common ground, and connect the
+            node to both amplifier inputs. Use shared ground. The calculated
+            divider voltage is the amplifier input; ADS1115 A3 (lift) and A0
+            (drag) measure the amplifier outputs. Verify safe wiring and VOUT0
+            with a meter before starting. DAC output is not physically read back.
+          </div>
+          <div class="rows" style="margin-top: 12px">
+            <label><input id="ampConfirmDisconnected" type="checkbox"> H-6910 and tunnel hardware are disconnected.</label>
+            <label><input id="ampConfirmDivider" type="checkbox"> Divider values, node wiring, and shared ground are verified.</label>
+            <label><input id="ampConfirmStopped" type="checkbox"> Tunnel is stopped and the test area is clear.</label>
+          </div>
+          <div class="actions" style="margin-top: 14px">
+            <button type="button" id="startAmplifierCalibrationButton" onclick="startAmplifierCalibration()">Start 0–10 V Calibration</button>
+            <button type="button" id="cancelAmplifierCalibrationButton" onclick="cancelAmplifierCalibration()" disabled>Cancel / Return DAC to 0 V</button>
+            <button type="button" onclick="refreshAmplifierCalibration()">Refresh saved calibration</button>
+          </div>
+          <div class="message" id="amplifierCalibrationMessage" role="status" aria-live="polite">No calibration sweep is running.</div>
+          <div class="muted" id="amplifierCalibrationStatus">Loading saved calibration…</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>DAC command (V)</th><th>Calculated amplifier input (V)</th><th>Lift ADS output (V)</th><th>Drag ADS output (V)</th></tr></thead>
+              <tbody id="amplifierCalibrationRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -470,6 +506,8 @@
       dacStatus: '/api/tunnel/status',
       dacOutput: '/api/tunnel/bench-output',
       dacStop: '/api/tunnel/bench-stop',
+      rawInputs: '/api/inputs/raw',
+      amplifierCalibration: '/api/amplifier-calibration',
       teams: '/api/teams',
       selectTeam: '/api/team/select',
       calibration: '/api/calibration',
@@ -515,6 +553,8 @@
     let calibrationCaptureSocket = null;
     let calibrationCaptureTimeout = null;
     let internalTestingVisible = false;
+    let amplifierCalibrationInProgress = false;
+    let amplifierCalibrationCancelled = false;
 
     function forceUnitToNewtons(unit) {
       if (unit === 'lbf') return 4.4482216153;
@@ -541,10 +581,15 @@
     }
 
     function showPage(page) {
+      if (amplifierCalibrationInProgress &&
+          page !== 'amplifier-calibration') {
+        cancelAmplifierCalibration();
+      }
       document.querySelectorAll('.page').forEach(section => section.classList.toggle('active', section.id === page));
       document.querySelectorAll('.nav button').forEach(button => button.classList.toggle('active', button.dataset.page === page));
       if (page === 'measurements') drawChart();
       if (page === 'dac-test') refreshDacTestStatus();
+      if (page === 'amplifier-calibration') refreshAmplifierCalibration();
       setRealtimeActive(page === 'realtime-measurement');
     }
 
@@ -562,9 +607,11 @@
     function toggleInternalTesting(enabled) {
       internalTestingVisible = enabled;
       $('dacTestTab').hidden = !internalTestingVisible;
+      $('amplifierCalibrationTab').hidden = !internalTestingVisible;
       if (internalTestingVisible) {
         showPage('dac-test');
-      } else if ($('dac-test').classList.contains('active')) {
+      } else if ($('dac-test').classList.contains('active') ||
+                 $('amplifier-calibration').classList.contains('active')) {
         showPage('overview');
       }
     }
@@ -572,7 +619,7 @@
     function updateDacTestStatus(status) {
       const voltage = status.commandedVoltage;
       $('dacTestStatus').textContent = status.benchTestActive
-        ? `Bench command active · ${voltage === null ? 'voltage unreported' : `${Number(voltage).toFixed(2)} V commanded`}`
+        ? `Bench command active · ${voltage === null ? 'voltage unreported' : `${Number(voltage).toFixed(3)} V commanded`}`
         : status.dacConnected
           ? 'DAC connected · no active bench command'
           : 'DAC connection not confirmed';
@@ -607,7 +654,7 @@
         });
         updateDacTestStatus(status);
         $('dacTestMessage').textContent =
-          `DAC command accepted: ${Number(status.commandedVoltage).toFixed(2)} V. Measure VOUT0 with a multimeter; the ESP32 cannot verify it.`;
+          `DAC command accepted: ${Number(status.commandedVoltage).toFixed(3)} V. Measure VOUT0 with a multimeter; the ESP32 cannot verify it.`;
       } catch (error) {
         $('dacTestMessage').textContent =
           `Could not set DAC output: ${error.message}`;
@@ -629,6 +676,247 @@
         $('dacTestMessage').textContent =
           `Could not stop DAC bench output: ${error.message}`;
       }
+    }
+
+    function renderAmplifierCalibration(lift, drag, dividerRatio) {
+      const rows = $('amplifierCalibrationRows');
+      rows.replaceChildren();
+      const count = Math.min(lift.length, drag.length);
+      for (let index = 0; index < count; index++) {
+        const row = document.createElement('tr');
+        const values = [
+          Number(lift[index].inputVolts) / dividerRatio,
+          Number(lift[index].inputVolts),
+          Number(lift[index].adcOutputVolts),
+          Number(drag[index].adcOutputVolts)
+        ];
+        values.forEach(value => {
+          const cell = document.createElement('td');
+          cell.textContent = Number.isFinite(value) ? value.toFixed(6) : '—';
+          row.appendChild(cell);
+        });
+        rows.appendChild(row);
+      }
+    }
+
+    async function refreshAmplifierCalibration() {
+      try {
+        const result = await requestJson(API.amplifierCalibration, {
+          cache: 'no-store'
+        });
+        const ratio = Number(result.dividerRatio);
+        const lift = Array.isArray(result.lift) ? result.lift : [];
+        const drag = Array.isArray(result.drag) ? result.drag : [];
+        renderAmplifierCalibration(lift, drag, ratio);
+        $('amplifierCalibrationStatus').textContent =
+          result.calibrationLoaded
+            ? `Saved calibration loaded · ${Math.min(lift.length, drag.length)} points · divider ratio ${ratio.toPrecision(6)}.`
+            : 'No valid amplifier calibration is saved.';
+      } catch (error) {
+        $('amplifierCalibrationStatus').textContent =
+          `Could not load saved amplifier calibration: ${error.message}`;
+      }
+    }
+
+    function setAmplifierCalibrationMessage(message, isError = false) {
+      const element = $('amplifierCalibrationMessage');
+      element.textContent = message;
+      element.classList.toggle('error', isError);
+    }
+
+    function waitForAmplifierCalibration(milliseconds) {
+      const deadline = Date.now() + milliseconds;
+      return new Promise((resolve, reject) => {
+        function check() {
+          if (amplifierCalibrationCancelled) {
+            reject(new Error('Calibration cancelled.'));
+            return;
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            resolve();
+            return;
+          }
+          setTimeout(check, Math.min(100, remaining));
+        }
+        check();
+      });
+    }
+
+    async function averageAmplifierOutputs(dacVoltage, durationMs,
+                                            minimumSamples) {
+      const deadline = Date.now() + durationMs;
+      const readings = { lift: [], drag: [] };
+      let lastSequence = null;
+      while (Date.now() < deadline) {
+        if (amplifierCalibrationCancelled) {
+          throw new Error('Calibration cancelled.');
+        }
+        const sample = await requestJson(API.rawInputs, { cache: 'no-store' });
+        if (Date.now() >= deadline) break;
+        if (!sample.adsAvailable) {
+          throw new Error(`ADS1115 unavailable: ${sample.adsError || 'no details'}`);
+        }
+        if (sample.sequence !== lastSequence) {
+          lastSequence = sample.sequence;
+          if (sample.liftValid && sample.dragValid &&
+              Number.isFinite(sample.liftVolts) &&
+              Number.isFinite(sample.dragVolts)) {
+            readings.lift.push(sample.liftVolts);
+            readings.drag.push(sample.dragVolts);
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      if (readings.lift.length < minimumSamples ||
+          readings.drag.length < minimumSamples) {
+        throw new Error(
+          `Only ${readings.lift.length} valid ADS1115 pairs were captured at ${dacVoltage} V; at least ${minimumSamples} are required.`
+        );
+      }
+      const average = values =>
+        values.reduce((sum, value) => sum + value, 0) / values.length;
+      return {
+        liftAdcOutputVolts: average(readings.lift),
+        dragAdcOutputVolts: average(readings.drag),
+        sampleCount: readings.lift.length
+      };
+    }
+
+    async function startAmplifierCalibration() {
+      if (amplifierCalibrationInProgress) return;
+      const confirmations = [
+        'ampConfirmDisconnected',
+        'ampConfirmDivider',
+        'ampConfirmStopped'
+      ];
+      if (!confirmations.every(id => $(id).checked)) {
+        setAmplifierCalibrationMessage(
+          'Complete all three safety checks before starting.', true);
+        return;
+      }
+      if (!window.confirm(
+        'This will command DAC VOUT0 from 0 V through 10 V. Confirm the H-6910 is disconnected and the divider is wired as described.'
+      )) return;
+
+      amplifierCalibrationInProgress = true;
+      amplifierCalibrationCancelled = false;
+      $('startAmplifierCalibrationButton').disabled = true;
+      $('cancelAmplifierCalibrationButton').disabled = false;
+      const points = [];
+      let failure = null;
+      let cleanupFailure = null;
+      let dacCommandAttempted = false;
+      try {
+        const plan = await requestJson(API.amplifierCalibration, {
+          cache: 'no-store'
+        });
+        const pointCount = Number(plan.pointCount);
+        const voltageStep = Number(plan.dacVoltageStep);
+        const settleDurationMs = Number(plan.settleDurationMs);
+        const averageDurationMs = Number(plan.averageDurationMs);
+        const minimumSamples = Number(plan.minimumAverageSamples);
+        if (!Number.isInteger(pointCount) || pointCount < 2 ||
+            !Number.isFinite(voltageStep) || voltageStep <= 0 ||
+            !Number.isFinite(settleDurationMs) || settleDurationMs <= 0 ||
+            !Number.isFinite(averageDurationMs) || averageDurationMs <= 0 ||
+            !Number.isInteger(minimumSamples) || minimumSamples < 1) {
+          throw new Error('Firmware returned an invalid calibration sweep plan.');
+        }
+        const status = await requestJson(API.dacStatus, { cache: 'no-store' });
+        if (!status.dacBenchTestEnabled || !status.dacConnected) {
+          throw new Error('DAC bench mode is disabled or the DAC is not connected.');
+        }
+        if (status.running || status.benchTestActive) {
+          throw new Error(
+            'Stop the tunnel test and any existing DAC bench command before calibrating.'
+          );
+        }
+
+        for (let index = 0; index < pointCount; index++) {
+          if (amplifierCalibrationCancelled) {
+            throw new Error('Calibration cancelled.');
+          }
+          const dacVoltage = index * voltageStep;
+          dacCommandAttempted = true;
+          await requestJson(API.dacOutput, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ voltage: dacVoltage })
+          });
+          const settleSeconds = settleDurationMs / 1000;
+          const settleLabel = Number.isInteger(settleSeconds)
+            ? String(settleSeconds)
+            : settleSeconds.toFixed(1);
+          setAmplifierCalibrationMessage(
+            `Point ${index + 1} of ${pointCount}: DAC ${dacVoltage} V commanded; waiting ${settleLabel} seconds to settle.`
+          );
+          await waitForAmplifierCalibration(settleDurationMs);
+          const average = await averageAmplifierOutputs(
+            dacVoltage, averageDurationMs, minimumSamples);
+          points.push({ dacVoltage, ...average });
+          setAmplifierCalibrationMessage(
+            `Point ${index + 1} of ${pointCount} captured at ${dacVoltage} V using ${average.sampleCount} distinct ADS1115 pairs.`
+          );
+        }
+      } catch (error) {
+        failure = error;
+      }
+
+      if (dacCommandAttempted) {
+        try {
+          await requestJson(API.dacStop, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+          });
+        } catch (error) {
+          cleanupFailure = error;
+        }
+      }
+
+      amplifierCalibrationInProgress = false;
+      $('startAmplifierCalibrationButton').disabled = false;
+      $('cancelAmplifierCalibrationButton').disabled = true;
+      if (failure || cleanupFailure || amplifierCalibrationCancelled) {
+        const details = [
+          failure && failure.message,
+          cleanupFailure && `Could not return DAC to 0 V: ${cleanupFailure.message}`
+        ].filter(Boolean).join(' ');
+        setAmplifierCalibrationMessage(
+          details || 'Calibration cancelled; the DAC was returned to 0 V.',
+          Boolean(failure || cleanupFailure)
+        );
+        if (!cleanupFailure) $('dacTestVoltage').value = '0';
+        return;
+      }
+
+      try {
+        const result = await requestJson(API.amplifierCalibration, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ points })
+        });
+        if (!result.calibrationLoaded) {
+          throw new Error('Firmware did not confirm the saved calibration.');
+        }
+        setAmplifierCalibrationMessage(
+          'Calibration saved and applied to cascaded amplifier conversion.'
+        );
+        $('dacTestVoltage').value = '0';
+        await refreshAmplifierCalibration();
+      } catch (error) {
+        setAmplifierCalibrationMessage(
+          `Could not save amplifier calibration: ${error.message}`, true);
+      }
+    }
+
+    function cancelAmplifierCalibration() {
+      if (!amplifierCalibrationInProgress) return;
+      amplifierCalibrationCancelled = true;
+      setAmplifierCalibrationMessage(
+        'Cancellation requested; returning DAC to 0 V after the current operation.'
+      );
     }
 
     function setRealtimeActive(active) {

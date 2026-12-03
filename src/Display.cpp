@@ -93,8 +93,15 @@ bool initializeIpDisplay() {
   const uint8_t ssidTitleLabelId =
       display->drawString(10, 90, "Wi-Fi Network", 1, LIGHTGREY);
   ssidLabelId = display->drawString(10, 112, "Not connected", 1, CYAN);
+  const uint8_t passwordTitleLabelId =
+      display->drawString(10, 150, "Wi-Fi Password", 1, LIGHTGREY);
+  const String wifiPassword =
+      WIFI_PASSWORD[0] == '\0' ? "Not configured" : String(WIFI_PASSWORD);
+  const uint8_t passwordValueLabelId =
+      display->drawString(10, 172, wifiPassword, 0, CYAN);
   if (ipTitleLabelId == 0 || ipLabelId == 0 || ssidTitleLabelId == 0 ||
-      ssidLabelId == 0) {
+      ssidLabelId == 0 || passwordTitleLabelId == 0 ||
+      passwordValueLabelId == 0) {
     Serial.println("ERROR: Could not create DFR0997 status text.");
     return false;
   }

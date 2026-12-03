@@ -73,17 +73,17 @@ voltages measured before amplification.
 Calibration now has two selectable methods per team and test object. Standard
 mode uses one combined curve from ADS1115 amplifier-output voltage directly
 to force. Cascaded mode stores the load-cell force-to-pre-amplifier-voltage
-curve per team/object and uses separate hardcoded lift and drag
-amplifier-input-to-ADC-output curves from
-[AmplifierCalibration.h](./include/AmplifierCalibration.h). At measurement
-time, the firmware fits a line to the amplifier input/output voltage points,
-then inverts its slope and offset to recover the pre-amplifier load-cell
-voltage before applying the team/object load-cell curve. The Real-Time
-Measurement page displays this inferred amplifier input voltage. The new
-header contains the provided lift/drag measurements converted from millivolts
-to volts. Both amplifier curves use linear least-squares fits and extrapolate
-beyond measured outputs. Extrapolated readings are less reliable and should be
-checked against known loads.
+curve per team/object and uses the lift and drag amplifier calibration points
+captured by the Internal Testing amplifier-calibration sweep. The sweep
+commands 0–10 V from the DAC in 1 V steps through a 266.85 kΩ / 0.9852 kΩ
+divider, waits 2 seconds to settle, and records a 2-second ADS1115 average for
+each amplifier output. It stores the calculated divider input and measured
+ADS1115 output in `/amplifier_calibration.json`; both channels are fit with
+positive-slope linear least squares and reloaded at startup. At measurement
+time, the firmware inverts those fits to recover the pre-amplifier load-cell
+voltage before applying the team/object load-cell curve. Both curves
+extrapolate beyond measured outputs; extrapolated readings are less reliable
+and should be checked against known loads.
 
 The default sweep is 21, 26, 31, and 36 mph. Each step waits for the configured
 tunnel settling time, then advances when calibrated readings meet the
@@ -155,8 +155,9 @@ now supports keeping those measurements separate from the amplifier transfer
 curve, while retaining the original one-curve method for a calibration
 performed on the complete system. The first implementation left cascaded
 force output unavailable because amplifier data had not yet been supplied.
-The operator has since provided the lift/drag data table; its points are now
-hardcoded and fitted by least squares rather than replaced with guessed values.
+The former hardcoded amplifier points have been replaced with the divider-based
+Internal Testing sweep documented above; it saves measured calibration data
+separately from team/load-cell calibration.
 
 ## Current limits and verification status
 
@@ -164,9 +165,10 @@ hardcoded and fitted by least squares rather than replaced with guessed values.
   false, safety prerequisites are not marked verified, and the H-6910 must
   remain disconnected until its input range, polarity, common reference, and
   safe-stop behavior have been independently confirmed.
-- Firmware and SPIFFS builds have succeeded. Browser checks exercised the
-  setup-error flow and the five-second averaging calculation with simulated
-  readings.
+- Firmware and SPIFFS builds have succeeded. Browser checks exercised the new
+  calibration tab, a simulated 11-point sweep and save, and cancellation with
+  DAC-zero cleanup. Earlier checks also covered setup errors and live
+  averaging with simulated readings.
 - These software checks do not replace physical verification. Confirm the
   installed amplifier models, gain and zero-load offsets; check ADS1115 input
   voltages and A0/A3 channel behavior with a meter; calibrate using known

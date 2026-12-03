@@ -94,6 +94,7 @@ constexpr size_t MaxTeamNameLength = 32;
 constexpr size_t MaxCalibrationPoints = 51;
 constexpr size_t MaxMovingAverageSamples = 500;
 constexpr char StationDataPath[] = "/station.json";
+constexpr char AmplifierCalibrationPath[] = "/amplifier_calibration.json";
 constexpr uint32_t DisplayRefreshIntervalMs = 5000U;
 
 AsyncWebServer server(80);
@@ -103,6 +104,8 @@ constexpr uint32_t RealtimeInputSendIntervalMs = 100U;
 SemaphoreHandle_t stateMutex = nullptr;
 TestSettings settings;
 std::vector<TeamRecord> teams;
+std::vector<AmplifierCalibration::Point> liftAmplifierCalibration;
+std::vector<AmplifierCalibration::Point> dragAmplifierCalibration;
 String currentTeam;
 std::vector<TestSample> testSamples;
 bool testSamplesTruncated = false;
@@ -269,8 +272,6 @@ bool validCalibration(const std::vector<CalibrationPoint> &points) {
 bool validAmplifierCalibration(const AmplifierCalibration::Point *points,
                                size_t count) {
   if (points == nullptr || count < 2 || count > 32) return false;
-  const bool outputIncreasing =
-      points[1].adcOutputVolts > points[0].adcOutputVolts;
   for (size_t i = 0; i < count; ++i) {
     if (!isfinite(points[i].inputVolts) ||
         !isfinite(points[i].adcOutputVolts) ||
@@ -279,10 +280,7 @@ bool validAmplifierCalibration(const AmplifierCalibration::Point *points,
       return false;
     }
     if (i > 0 &&
-        (points[i].inputVolts <= points[i - 1].inputVolts ||
-         (outputIncreasing
-              ? points[i].adcOutputVolts <= points[i - 1].adcOutputVolts
-              : points[i].adcOutputVolts >= points[i - 1].adcOutputVolts))) {
+        points[i].inputVolts <= points[i - 1].inputVolts) {
       return false;
     }
   }
@@ -291,12 +289,10 @@ bool validAmplifierCalibration(const AmplifierCalibration::Point *points,
 
 const AmplifierCalibration::Point *amplifierCalibrationPoints(
     bool lift, size_t &count) {
-  if (lift) {
-    count = AmplifierCalibration::LiftPointCount;
-    return AmplifierCalibration::LiftCurve;
-  }
-  count = AmplifierCalibration::DragPointCount;
-  return AmplifierCalibration::DragCurve;
+  const std::vector<AmplifierCalibration::Point> &points =
+      lift ? liftAmplifierCalibration : dragAmplifierCalibration;
+  count = points.size();
+  return points.empty() ? nullptr : points.data();
 }
 
 bool amplifierCalibrationLoaded(bool lift);
@@ -436,6 +432,97 @@ void loadStationData() {
   teams = loaded;
   const char *selected = document["currentTeam"] | "";
   if (findTeam(String(selected)) != nullptr) currentTeam = selected;
+}
+
+bool writeAmplifierCalibration(
+    const std::vector<AmplifierCalibration::Point> &liftPoints,
+    const std::vector<AmplifierCalibration::Point> &dragPoints) {
+  JsonDocument document;
+  JsonArray lift = document["lift"].to<JsonArray>();
+  JsonArray drag = document["drag"].to<JsonArray>();
+  for (const AmplifierCalibration::Point &point : liftPoints) {
+    JsonObject item = lift.add<JsonObject>();
+    item["inputVolts"] = point.inputVolts;
+    item["adcOutputVolts"] = point.adcOutputVolts;
+  }
+  for (const AmplifierCalibration::Point &point : dragPoints) {
+    JsonObject item = drag.add<JsonObject>();
+    item["inputVolts"] = point.inputVolts;
+    item["adcOutputVolts"] = point.adcOutputVolts;
+  }
+
+  File file = SPIFFS.open("/amplifier_calibration.tmp", FILE_WRITE);
+  if (!file) return false;
+  const size_t expected = measureJson(document);
+  const size_t written = serializeJson(document, file);
+  file.close();
+  if (written != expected) {
+    SPIFFS.remove("/amplifier_calibration.tmp");
+    return false;
+  }
+  const bool hadPrevious = SPIFFS.exists(AmplifierCalibrationPath);
+  if (SPIFFS.exists("/amplifier_calibration.bak")) {
+    SPIFFS.remove("/amplifier_calibration.bak");
+  }
+  if (hadPrevious &&
+      !SPIFFS.rename(AmplifierCalibrationPath, "/amplifier_calibration.bak")) {
+    SPIFFS.remove("/amplifier_calibration.tmp");
+    return false;
+  }
+  if (!SPIFFS.rename("/amplifier_calibration.tmp",
+                     AmplifierCalibrationPath)) {
+    if (hadPrevious) {
+      SPIFFS.rename("/amplifier_calibration.bak", AmplifierCalibrationPath);
+    }
+    SPIFFS.remove("/amplifier_calibration.tmp");
+    return false;
+  }
+  if (SPIFFS.exists("/amplifier_calibration.bak")) {
+    SPIFFS.remove("/amplifier_calibration.bak");
+  }
+  return true;
+}
+
+void loadAmplifierCalibration() {
+  if (!SPIFFS.exists(AmplifierCalibrationPath) &&
+      SPIFFS.exists("/amplifier_calibration.bak")) {
+    SPIFFS.rename("/amplifier_calibration.bak", AmplifierCalibrationPath);
+  }
+  if (!SPIFFS.exists(AmplifierCalibrationPath)) return;
+
+  File file = SPIFFS.open(AmplifierCalibrationPath, FILE_READ);
+  if (!file) {
+    Serial.println("ERROR: Could not read amplifier calibration from SPIFFS.");
+    return;
+  }
+  JsonDocument document;
+  const DeserializationError error = deserializeJson(document, file);
+  file.close();
+  if (error || !document["lift"].is<JsonArray>() ||
+      !document["drag"].is<JsonArray>()) {
+    Serial.println("ERROR: Saved amplifier calibration is invalid.");
+    return;
+  }
+
+  std::vector<AmplifierCalibration::Point> liftPoints;
+  std::vector<AmplifierCalibration::Point> dragPoints;
+  for (JsonObjectConst item : document["lift"].as<JsonArrayConst>()) {
+    liftPoints.push_back({item["inputVolts"] | NAN,
+                          item["adcOutputVolts"] | NAN});
+  }
+  for (JsonObjectConst item : document["drag"].as<JsonArrayConst>()) {
+    dragPoints.push_back({item["inputVolts"] | NAN,
+                          item["adcOutputVolts"] | NAN});
+  }
+  if (liftPoints.size() != AmplifierCalibration::DacCalibrationPointCount ||
+      dragPoints.size() != AmplifierCalibration::DacCalibrationPointCount ||
+      !validAmplifierCalibration(liftPoints.data(), liftPoints.size()) ||
+      !validAmplifierCalibration(dragPoints.data(), dragPoints.size())) {
+    Serial.println("ERROR: Saved amplifier calibration points failed validation.");
+    return;
+  }
+  liftAmplifierCalibration = liftPoints;
+  dragAmplifierCalibration = dragPoints;
 }
 
 struct CalibrationPolynomial {
@@ -601,9 +688,7 @@ bool fitAmplifierLine(const AmplifierCalibration::Point *points,
   polynomial.coefficients[2] = 0.0;
 
   const double slope = polynomial.coefficients[1] / polynomial.scale;
-  const double expectedDirection =
-      points[count - 1].adcOutputVolts > points[0].adcOutputVolts ? 1.0 : -1.0;
-  return isfinite(slope) && expectedDirection * slope > 1e-9;
+  return isfinite(slope) && slope > 1e-9;
 }
 
 bool amplifierCalibrationLoaded(bool lift) {
@@ -1188,6 +1273,129 @@ void handleDacBenchStop(AsyncWebServerRequest *request) {
   }
   JsonDocument response;
   addTunnelStatus(response);
+  sendJson(request, 200, response);
+}
+
+void handleAmplifierCalibration(AsyncWebServerRequest *request) {
+  if (!lockState()) {
+    sendError(request, 503, "Amplifier calibration state is unavailable");
+    return;
+  }
+  JsonDocument response;
+  response["calibrationLoaded"] =
+      amplifierCalibrationLoaded(true) && amplifierCalibrationLoaded(false);
+  response["dividerRatio"] = AmplifierCalibration::DividerRatio;
+  response["pointCount"] = AmplifierCalibration::DacCalibrationPointCount;
+  response["dacVoltageStep"] =
+      AmplifierCalibration::DacCalibrationVoltageStep;
+  response["settleDurationMs"] =
+      AmplifierCalibration::AmplifierSettleDurationMs;
+  response["averageDurationMs"] =
+      AmplifierCalibration::AmplifierAverageDurationMs;
+  response["minimumAverageSamples"] =
+      AmplifierCalibration::MinimumAverageSamples;
+  JsonArray lift = response["lift"].to<JsonArray>();
+  JsonArray drag = response["drag"].to<JsonArray>();
+  for (const AmplifierCalibration::Point &point : liftAmplifierCalibration) {
+    JsonObject item = lift.add<JsonObject>();
+    item["inputVolts"] = point.inputVolts;
+    item["adcOutputVolts"] = point.adcOutputVolts;
+  }
+  for (const AmplifierCalibration::Point &point : dragAmplifierCalibration) {
+    JsonObject item = drag.add<JsonObject>();
+    item["inputVolts"] = point.inputVolts;
+    item["adcOutputVolts"] = point.adcOutputVolts;
+  }
+  unlockState();
+  sendJson(request, 200, response);
+}
+
+void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
+                                    uint8_t *body, size_t length,
+                                    size_t index, size_t total) {
+  if (!Config::DacBenchTestEnabled ||
+      Config::TunnelHardwareControlEnabled) {
+    sendError(request, 403,
+              "Amplifier calibration requires DAC bench-test mode.");
+    return;
+  }
+  if (index != 0 || length != total || total > 8192) {
+    sendError(request, 400, "Invalid or oversized request body");
+    return;
+  }
+  JsonDocument document;
+  if (deserializeJson(document, body, length)) {
+    sendError(request, 400, "Request body must be valid JSON");
+    return;
+  }
+  JsonArrayConst entries = document["points"].as<JsonArrayConst>();
+  if (entries.isNull() ||
+      entries.size() != AmplifierCalibration::DacCalibrationPointCount) {
+    sendError(request, 400,
+              "Provide exactly 11 amplifier calibration measurements.");
+    return;
+  }
+
+  std::vector<AmplifierCalibration::Point> liftPoints;
+  std::vector<AmplifierCalibration::Point> dragPoints;
+  liftPoints.reserve(entries.size());
+  dragPoints.reserve(entries.size());
+  size_t pointIndex = 0;
+  for (JsonObjectConst item : entries) {
+    const float expectedDacVoltage =
+        static_cast<float>(pointIndex) *
+        AmplifierCalibration::DacCalibrationVoltageStep;
+    const float dacVoltage = item["dacVoltage"] | NAN;
+    const float liftOutput = item["liftAdcOutputVolts"] | NAN;
+    const float dragOutput = item["dragAdcOutputVolts"] | NAN;
+    const int sampleCount = item["sampleCount"] | 0;
+    if (!isfinite(dacVoltage) ||
+        fabsf(dacVoltage - expectedDacVoltage) > 0.001f ||
+        !isfinite(liftOutput) || !isfinite(dragOutput) ||
+        sampleCount < AmplifierCalibration::MinimumAverageSamples) {
+      sendError(request, 400,
+                "Each point must contain at least five valid ADS1115 pairs across the 0–10 V, 1 V-step sweep.");
+      return;
+    }
+    const float calculatedInput =
+        dacVoltage * AmplifierCalibration::DividerRatio;
+    liftPoints.push_back({calculatedInput, liftOutput});
+    dragPoints.push_back({calculatedInput, dragOutput});
+    ++pointIndex;
+  }
+  CalibrationPolynomial liftFit;
+  CalibrationPolynomial dragFit;
+  if (!validAmplifierCalibration(liftPoints.data(), liftPoints.size()) ||
+      !validAmplifierCalibration(dragPoints.data(), dragPoints.size()) ||
+      !fitAmplifierLine(liftPoints.data(), liftPoints.size(), liftFit) ||
+      !fitAmplifierLine(dragPoints.data(), dragPoints.size(), dragFit)) {
+    sendError(request, 400,
+              "Amplifier measurements must produce a positive linear response.");
+    return;
+  }
+
+  if (!lockState()) {
+    sendError(request, 503, "Amplifier calibration state is unavailable");
+    return;
+  }
+  if (testRunning || getWindTunnelControlStatus().running) {
+    unlockState();
+    sendError(request, 409,
+              "Stop the active test before saving amplifier calibration.");
+    return;
+  }
+  if (!writeAmplifierCalibration(liftPoints, dragPoints)) {
+    unlockState();
+    sendError(request, 500, "Could not persist amplifier calibration to SPIFFS.");
+    return;
+  }
+  liftAmplifierCalibration = liftPoints;
+  dragAmplifierCalibration = dragPoints;
+  unlockState();
+
+  JsonDocument response;
+  response["calibrationLoaded"] = true;
+  response["pointCount"] = liftPoints.size();
   sendJson(request, 200, response);
 }
 
@@ -1848,6 +2056,11 @@ void configureRoutes() {
   server.on("/api/tunnel/bench-output", HTTP_POST, [](AsyncWebServerRequest *) {},
             nullptr, handleDacBenchOutput);
   server.on("/api/tunnel/bench-stop", HTTP_POST, handleDacBenchStop);
+  server.on("/api/amplifier-calibration", HTTP_GET,
+            handleAmplifierCalibration);
+  server.on("/api/amplifier-calibration", HTTP_POST,
+            [](AsyncWebServerRequest *) {}, nullptr,
+            handleSaveAmplifierCalibration);
   server.on("/api/inputs/raw", HTTP_GET, handleRawInputs);
   server.on("/api/i2c/scan", HTTP_GET, handleI2cScan);
   server.on("/api/teams", HTTP_GET, handleTeams);
@@ -1874,6 +2087,7 @@ void initializeWebServer() {
     Serial.println("ERROR: SPIFFS could not be mounted.");
   } else {
     loadStationData();
+    loadAmplifierCalibration();
   }
 
   beginWifi();

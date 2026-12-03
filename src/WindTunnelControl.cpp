@@ -228,6 +228,12 @@ bool stopDACBenchTest(const char **error) {
     }
     return false;
   }
+  if (getWindTunnelControlStatus().running) {
+    if (error != nullptr) {
+      *error = "Stop the test before using DAC bench-test mode.";
+    }
+    return false;
+  }
   if (!setDACVoltage(0.0f)) {
     if (error != nullptr) {
       *error = "Could not send the 0 V bench-test command.";
