@@ -67,10 +67,11 @@ to force. Cascaded mode stores the load-cell force-to-pre-amplifier-voltage
 curve per team/object and uses separate hardcoded lift and drag
 amplifier-input-to-ADC-output curves from
 [AmplifierCalibration.h](./include/AmplifierCalibration.h). At measurement
-time, the firmware first inverses the amplifier curve to recover the
+time, the firmware first inverts the amplifier curve to recover the
 pre-amplifier load-cell voltage, then applies the load-cell curve. The new
-header intentionally has no active calibration points yet; cascaded force
-output stays unavailable until actual measured curves are entered.
+header contains the provided lift/drag measurements converted from millivolts
+to volts. Both amplifier curves use quadratic least-squares fits; cascaded
+force output is available only within the measured calibration ranges.
 
 The default sweep is 21, 26, 31, and 36 mph. Each step waits for the configured
 tunnel settling time, then advances when calibrated readings meet the
@@ -123,14 +124,16 @@ to Test Setup, displays the error, and focuses the invalid setting. Advanced
 timing and optional amplifier-correction controls are collapsed to make the
 normal setup shorter.
 
-### Amplifier correction values were not known
+### Optional CSV input-delta settings remain separate
 
 The CSV already recorded ADS1115 and amplifier-output values, but calculating
-the load-cell signal before amplification also requires each channel's gain
-and zero-load output offset. Test Setup now accepts those settings rather
-than assuming them. The lift offset is prefilled at 1.0 V based on the
-operator's report and should be verified with no load; drag gain and offset
-must be measured/configured before corrected drag values can be calculated.
+the load-cell signal delta before amplification with the optional CSV columns
+requires each channel's scalar gain and zero-load output offset. These are
+separate from the hardcoded curve calibration. Test Setup accepts the optional
+settings rather than assuming them. The lift offset is prefilled at 1.0 V
+based on the operator's report and should be verified with no load; drag gain
+and offset must be measured/configured before those optional CSV values can be
+calculated.
 
 ### Calibration measurements come from different stages
 
@@ -138,9 +141,10 @@ A load cell may already have a force-to-voltage curve measured before its
 amplifier, while this station's ADC sees the amplifier output. Calibration
 now supports keeping those measurements separate from the amplifier transfer
 curve, while retaining the original one-curve method for a calibration
-performed on the complete system. No amplifier transfer points were supplied,
-so the hardcoded curve file is intentionally disabled rather than populated
-with guessed values.
+performed on the complete system. The first implementation left cascaded
+force output unavailable because amplifier data had not yet been supplied.
+The operator has since provided the lift/drag data table; its points are now
+hardcoded and fitted by least squares rather than replaced with guessed values.
 
 ## Current limits and verification status
 

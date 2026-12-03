@@ -64,8 +64,9 @@ supports two methods:
   before amplification at each known load. The hardcoded
   `include/AmplifierCalibration.h` curves map amplifier input voltage to ADC
   output voltage; measurement reverses that mapping first, then applies the
-  team/object load-cell curve to calculate force. Add measured points for both
-  amplifier channels to that header before this mode can produce force.
+  team/object load-cell curve to calculate force. The header now contains the
+  supplied lift/drag measurements; update those hardcoded points only when new
+  amplifier calibration measurements are taken.
 
 Select a team and object, then enter a known weight range that brackets zero.
 Voltages must be strictly monotonic for each sensor. With three or more
@@ -73,9 +74,12 @@ load-cell points, the firmware fits a monotonic quadratic least-squares curve;
 with two points, or when a quadratic fit would reverse direction, it uses a
 linear least-squares fit. It estimates the zero-load voltage and balances the
 force output before converting grams to Newtons. Amplifier curves are checked
-for finite, strictly monotonic points and use bounded linear interpolation;
-values outside either calibration range are unavailable rather than
-extrapolated. No amplifier calibration values are assumed or fabricated.
+for finite, strictly monotonic points and fit with a quadratic least-squares
+curve (falling back to linear least squares if the quadratic fit would reverse
+direction). The firmware numerically inverts that fitted curve only within
+the measured input range; values outside the calibration range are unavailable
+rather than extrapolated. The supplied amplifier points produce an R-squared
+of about 0.9999919 for lift and 0.9999902 for drag.
 Calibration only describes the data supplied by the operator; validate the
 sensor, loads, and units physically. Existing team-only calibration records
 are preserved under the default object, NACA 4424, and Standard mode because

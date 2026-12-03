@@ -294,47 +294,9 @@ const AmplifierCalibration::Point *amplifierCalibrationPoints(
   return AmplifierCalibration::DragCurve;
 }
 
-bool amplifierCalibrationLoaded(bool lift) {
-  size_t count = 0;
-  const AmplifierCalibration::Point *points =
-      amplifierCalibrationPoints(lift, count);
-  return validAmplifierCalibration(points, count);
-}
-
+bool amplifierCalibrationLoaded(bool lift);
 bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
-                                  float &inputVolts) {
-  size_t count = 0;
-  const AmplifierCalibration::Point *points =
-      amplifierCalibrationPoints(lift, count);
-  if (!isfinite(adcOutputVolts) ||
-      !validAmplifierCalibration(points, count)) {
-    return false;
-  }
-
-  const float firstOutput = points[0].adcOutputVolts;
-  const float lastOutput = points[count - 1].adcOutputVolts;
-  if (adcOutputVolts < min(firstOutput, lastOutput) ||
-      adcOutputVolts > max(firstOutput, lastOutput)) {
-    return false;
-  }
-  for (size_t i = 1; i < count; ++i) {
-    const float lowerOutput =
-        min(points[i - 1].adcOutputVolts, points[i].adcOutputVolts);
-    const float upperOutput =
-        max(points[i - 1].adcOutputVolts, points[i].adcOutputVolts);
-    if (adcOutputVolts < lowerOutput || adcOutputVolts > upperOutput) {
-      continue;
-    }
-    const float fraction =
-        (adcOutputVolts - points[i - 1].adcOutputVolts) /
-        (points[i].adcOutputVolts - points[i - 1].adcOutputVolts);
-    inputVolts =
-        points[i - 1].inputVolts +
-        fraction * (points[i].inputVolts - points[i - 1].inputVolts);
-    return isfinite(inputVolts);
-  }
-  return false;
-}
+                                  float &inputVolts);
 
 bool forceCalibrationReady(const TeamRecord *team, const String &object) {
   if (team == nullptr) return false;
@@ -600,6 +562,141 @@ bool fitCalibrationPolynomial(const std::vector<CalibrationPoint> &points,
     }
   }
   return false;
+}
+
+bool solveAmplifierPolynomial(const AmplifierCalibration::Point *points,
+                              size_t count, uint8_t degree,
+                              CalibrationPolynomial &polynomial) {
+  const double minimumInput = points[0].inputVolts;
+  const double maximumInput = points[count - 1].inputVolts;
+  if (maximumInput <= minimumInput) return false;
+  polynomial.center = (minimumInput + maximumInput) * 0.5;
+  polynomial.scale = (maximumInput - minimumInput) * 0.5;
+  for (double &coefficient : polynomial.coefficients) coefficient = 0.0;
+
+  double sums[5] = {};
+  double weightedSums[3] = {};
+  for (size_t i = 0; i < count; ++i) {
+    const double x =
+        (points[i].inputVolts - polynomial.center) / polynomial.scale;
+    double power = 1.0;
+    for (uint8_t exponent = 0; exponent <= degree * 2; ++exponent) {
+      sums[exponent] += power;
+      if (exponent <= degree) {
+        weightedSums[exponent] += points[i].adcOutputVolts * power;
+      }
+      power *= x;
+    }
+  }
+
+  double matrix[3][4] = {};
+  for (uint8_t row = 0; row <= degree; ++row) {
+    for (uint8_t column = 0; column <= degree; ++column) {
+      matrix[row][column] = sums[row + column];
+    }
+    matrix[row][degree + 1] = weightedSums[row];
+  }
+  for (uint8_t column = 0; column <= degree; ++column) {
+    uint8_t pivot = column;
+    for (uint8_t row = column + 1; row <= degree; ++row) {
+      if (fabs(matrix[row][column]) > fabs(matrix[pivot][column])) {
+        pivot = row;
+      }
+    }
+    if (fabs(matrix[pivot][column]) < 1e-12) return false;
+    if (pivot != column) {
+      for (uint8_t entry = column; entry <= degree + 1; ++entry) {
+        const double value = matrix[column][entry];
+        matrix[column][entry] = matrix[pivot][entry];
+        matrix[pivot][entry] = value;
+      }
+    }
+    const double divisor = matrix[column][column];
+    for (uint8_t entry = column; entry <= degree + 1; ++entry) {
+      matrix[column][entry] /= divisor;
+    }
+    for (uint8_t row = 0; row <= degree; ++row) {
+      if (row == column) continue;
+      const double factor = matrix[row][column];
+      for (uint8_t entry = column; entry <= degree + 1; ++entry) {
+        matrix[row][entry] -= factor * matrix[column][entry];
+      }
+    }
+  }
+  for (uint8_t coefficient = 0; coefficient <= degree; ++coefficient) {
+    polynomial.coefficients[coefficient] =
+        matrix[coefficient][degree + 1];
+  }
+  return true;
+}
+
+bool fitAmplifierPolynomial(const AmplifierCalibration::Point *points,
+                            size_t count,
+                            CalibrationPolynomial &polynomial) {
+  if (!validAmplifierCalibration(points, count)) return false;
+  const double expectedDirection =
+      points[count - 1].adcOutputVolts > points[0].adcOutputVolts ? 1.0 : -1.0;
+  const uint8_t firstDegree = count >= 3 ? 2 : 1;
+  for (int degree = firstDegree; degree >= 1; --degree) {
+    if (!solveAmplifierPolynomial(points, count,
+                                  static_cast<uint8_t>(degree), polynomial)) {
+      continue;
+    }
+    const double derivativeAtMinimum =
+        polynomial.coefficients[1] -
+        2.0 * polynomial.coefficients[2];
+    const double derivativeAtMaximum =
+        polynomial.coefficients[1] +
+        2.0 * polynomial.coefficients[2];
+    if (expectedDirection * derivativeAtMinimum > 1e-9 &&
+        expectedDirection * derivativeAtMaximum > 1e-9) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool amplifierCalibrationLoaded(bool lift) {
+  size_t count = 0;
+  const AmplifierCalibration::Point *points =
+      amplifierCalibrationPoints(lift, count);
+  CalibrationPolynomial polynomial;
+  return fitAmplifierPolynomial(points, count, polynomial);
+}
+
+bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
+                                  float &inputVolts) {
+  size_t count = 0;
+  const AmplifierCalibration::Point *points =
+      amplifierCalibrationPoints(lift, count);
+  if (!isfinite(adcOutputVolts)) return false;
+  CalibrationPolynomial polynomial;
+  if (!fitAmplifierPolynomial(points, count, polynomial)) return false;
+
+  double lowerInput = points[0].inputVolts;
+  double upperInput = points[count - 1].inputVolts;
+  const double lowerOutput =
+      evaluateCalibrationPolynomial(polynomial, lowerInput);
+  const double upperOutput =
+      evaluateCalibrationPolynomial(polynomial, upperInput);
+  if (adcOutputVolts < min(lowerOutput, upperOutput) ||
+      adcOutputVolts > max(lowerOutput, upperOutput)) {
+    return false;
+  }
+  const bool outputIncreasing = upperOutput > lowerOutput;
+  for (uint8_t iteration = 0; iteration < 32; ++iteration) {
+    const double middleInput = (lowerInput + upperInput) * 0.5;
+    const double middleOutput =
+        evaluateCalibrationPolynomial(polynomial, middleInput);
+    if ((outputIncreasing && middleOutput < adcOutputVolts) ||
+        (!outputIncreasing && middleOutput > adcOutputVolts)) {
+      lowerInput = middleInput;
+    } else {
+      upperInput = middleInput;
+    }
+  }
+  inputVolts = static_cast<float>((lowerInput + upperInput) * 0.5);
+  return isfinite(inputVolts);
 }
 
 float calibratedForceFromVoltage(
