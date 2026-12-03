@@ -303,10 +303,24 @@
             <div class="measure">
               <h3>Lift · calibrated force</h3>
               <div class="force" id="realtimeLiftForce">—</div>
+              <div class="raw">Trailing 5-second moving average</div>
             </div>
             <div class="measure">
               <h3>Drag · calibrated force</h3>
               <div class="force" id="realtimeDragForce">—</div>
+              <div class="raw">Trailing 5-second moving average</div>
+            </div>
+          </div>
+          <div class="measurements" id="realtimeAmplifierInputs" aria-label="Inferred amplifier input voltages" hidden>
+            <div class="measure">
+              <h3>Lift · inferred amplifier input</h3>
+              <div class="force" id="realtimeLiftAmplifierInput">—</div>
+              <div class="raw">Trailing 5-second average · inferred from ADS1115 output using the linear amplifier calibration</div>
+            </div>
+            <div class="measure">
+              <h3>Drag · inferred amplifier input</h3>
+              <div class="force" id="realtimeDragAmplifierInput">—</div>
+              <div class="raw">Trailing 5-second average · inferred from ADS1115 output using the linear amplifier calibration</div>
             </div>
           </div>
           <div class="measurements">
@@ -322,19 +336,39 @@
             </div>
           </div>
           <div class="actions" style="margin-top: 16px">
-            <button type="button" id="realtimeAverageBtn" onclick="captureRealtimeAverage()">Capture 5-second average</button>
-            <span class="muted">Averages the live amplifier output voltage and ADC counts.</span>
+            <button type="button" id="realtimeAverageBtn" onclick="captureRealtimeAverage()">Capture 10-second average</button>
+            <span class="muted">Captures amplifier output voltage, ADC counts, inferred amplifier input, and calibrated force.</span>
           </div>
-          <div class="measurements" aria-label="Five-second average readings">
+          <div class="measurements" aria-label="Ten-second average readings">
             <div class="measure">
-              <h3>Lift · 5-second average</h3>
+              <h3>Lift · 10-second average</h3>
               <div class="force" id="realtimeLiftAverage">—</div>
               <div class="raw">Average ADC counts: <span id="realtimeLiftAverageCounts">—</span></div>
             </div>
             <div class="measure">
-              <h3>Drag · 5-second average</h3>
+              <h3>Drag · 10-second average</h3>
               <div class="force" id="realtimeDragAverage">—</div>
               <div class="raw">Average ADC counts: <span id="realtimeDragAverageCounts">—</span></div>
+            </div>
+            <div class="measure">
+              <h3>Lift · inferred amplifier input</h3>
+              <div class="force" id="realtimeLiftAmplifierCaptureAverage">—</div>
+              <div class="raw">Valid readings: <span id="realtimeLiftAmplifierCaptureCount">—</span></div>
+            </div>
+            <div class="measure">
+              <h3>Drag · inferred amplifier input</h3>
+              <div class="force" id="realtimeDragAmplifierCaptureAverage">—</div>
+              <div class="raw">Valid readings: <span id="realtimeDragAmplifierCaptureCount">—</span></div>
+            </div>
+            <div class="measure">
+              <h3>Lift · calibrated force</h3>
+              <div class="force" id="realtimeLiftForceCaptureAverage">—</div>
+              <div class="raw">Valid readings: <span id="realtimeLiftForceCaptureCount">—</span></div>
+            </div>
+            <div class="measure">
+              <h3>Drag · calibrated force</h3>
+              <div class="force" id="realtimeDragForceCaptureAverage">—</div>
+              <div class="raw">Valid readings: <span id="realtimeDragForceCaptureCount">—</span></div>
             </div>
           </div>
           <div class="message" id="realtimeAverageStatus" role="status" aria-live="polite">Start a capture when live readings are connected.</div>
@@ -470,6 +504,10 @@
     let realtimeSamples = [];
     let lastRealtimeSequence = null;
     let latestRealtimeData = null;
+    let amplifierInputAverageSamples = { lift: [], drag: [] };
+    let calibratedForceAverageSamples = { lift: [], drag: [] };
+    let lastRealtimeCalibrationSequence = null;
+    let realtimeCalibrationAverageSelection = '';
     let realtimeAverageCapture = null;
     let realtimeAverageTimer = null;
     let latestTestMeasurement = null;
@@ -838,6 +876,17 @@
           capture.count++;
           if (capture.firstSampleAt === null) capture.firstSampleAt = time;
           capture.lastSampleAt = time;
+          if (data.calibrationTeam === ($('team').value || '') &&
+              data.calibrationObject === $('object').value) {
+            addRealtimeCaptureValue(
+              capture, 'liftAmplifierInput', data.liftAmplifierInputVolts);
+            addRealtimeCaptureValue(
+              capture, 'dragAmplifierInput', data.dragAmplifierInputVolts);
+            addRealtimeCaptureValue(
+              capture, 'liftForceNewtons', data.liftForceNewtons);
+            addRealtimeCaptureValue(
+              capture, 'dragForceNewtons', data.dragForceNewtons);
+          }
         }
       }
       trimRealtimeSamples(Date.now());
@@ -856,40 +905,75 @@
       const startedAt = Date.now();
       realtimeAverageCapture = {
         startedAt,
-        endsAt: startedAt + 5000,
+        endsAt: startedAt + 10000,
         liftVoltsSum: 0,
         dragVoltsSum: 0,
         liftCountsSum: 0,
         dragCountsSum: 0,
         count: 0,
+        liftAmplifierInputSum: 0,
+        liftAmplifierInputCount: 0,
+        dragAmplifierInputSum: 0,
+        dragAmplifierInputCount: 0,
+        liftForceNewtonsSum: 0,
+        liftForceNewtonsCount: 0,
+        dragForceNewtonsSum: 0,
+        dragForceNewtonsCount: 0,
         firstSampleAt: null,
         lastSampleAt: null
       };
+      sendRealtimeCalibrationPreference();
       $('realtimeLiftAverage').textContent = 'Capturing…';
       $('realtimeDragAverage').textContent = 'Capturing…';
+      $('realtimeLiftAmplifierCaptureAverage').textContent = 'Capturing…';
+      $('realtimeDragAmplifierCaptureAverage').textContent = 'Capturing…';
+      $('realtimeLiftForceCaptureAverage').textContent = 'Capturing…';
+      $('realtimeDragForceCaptureAverage').textContent = 'Capturing…';
       $('realtimeLiftAverageCounts').textContent = '—';
       $('realtimeDragAverageCounts').textContent = '—';
+      $('realtimeLiftAmplifierCaptureCount').textContent = '—';
+      $('realtimeDragAmplifierCaptureCount').textContent = '—';
+      $('realtimeLiftForceCaptureCount').textContent = '—';
+      $('realtimeDragForceCaptureCount').textContent = '—';
       $('realtimeAverageBtn').disabled = true;
       $('realtimeAverageBtn').textContent = 'Averaging…';
-      $('realtimeAverageStatus').textContent = 'Collecting live readings for 5 seconds…';
+      $('realtimeAverageStatus').textContent = 'Collecting live readings for 10 seconds…';
       clearTimeout(realtimeAverageTimer);
       realtimeAverageTimer = setTimeout(
-        () => finishRealtimeAverage(realtimeAverageCapture), 5000
+        () => finishRealtimeAverage(realtimeAverageCapture), 10000
       );
+    }
+
+    function addRealtimeCaptureValue(capture, name, value) {
+      if (value === null || value === undefined ||
+          !Number.isFinite(Number(value))) return;
+      capture[`${name}Sum`] += Number(value);
+      capture[`${name}Count`]++;
     }
 
     function finishRealtimeAverage(capture) {
       if (!capture || capture !== realtimeAverageCapture) return;
       realtimeAverageCapture = null;
       realtimeAverageTimer = null;
+      sendRealtimeCalibrationPreference();
       $('realtimeAverageBtn').disabled = false;
-      $('realtimeAverageBtn').textContent = 'Capture 5-second average';
+      $('realtimeAverageBtn').textContent = 'Capture 10-second average';
 
-      if (capture.count < 10 ||
+      if (capture.count < 20 ||
           capture.firstSampleAt === null ||
-          capture.lastSampleAt - capture.firstSampleAt < 4000) {
+          capture.lastSampleAt - capture.firstSampleAt < 9000) {
         $('realtimeLiftAverage').textContent = '—';
         $('realtimeDragAverage').textContent = '—';
+        $('realtimeLiftAmplifierCaptureAverage').textContent = '—';
+        $('realtimeDragAmplifierCaptureAverage').textContent = '—';
+        $('realtimeLiftForceCaptureAverage').textContent = '—';
+        $('realtimeDragForceCaptureAverage').textContent = '—';
+        $('realtimeLiftAverageCounts').textContent = '—';
+        $('realtimeDragAverageCounts').textContent = '—';
+        $('realtimeLiftAmplifierCaptureCount').textContent = '—';
+        $('realtimeDragAmplifierCaptureCount').textContent = '—';
+        $('realtimeLiftForceCaptureCount').textContent = '—';
+        $('realtimeDragForceCaptureCount').textContent = '—';
         $('realtimeAverageStatus').textContent =
           'Not enough continuous readings for a reliable average. Check the sensor connection and try again.';
         return;
@@ -903,8 +987,36 @@
         (capture.liftCountsSum / capture.count).toFixed(1);
       $('realtimeDragAverageCounts').textContent =
         (capture.dragCountsSum / capture.count).toFixed(1);
+      $('realtimeLiftAmplifierCaptureAverage').textContent =
+        capture.liftAmplifierInputCount > 0
+          ? `${(capture.liftAmplifierInputSum /
+              capture.liftAmplifierInputCount * 1000).toFixed(3)} mV`
+          : 'NaN mV';
+      $('realtimeDragAmplifierCaptureAverage').textContent =
+        capture.dragAmplifierInputCount > 0
+          ? `${(capture.dragAmplifierInputSum /
+              capture.dragAmplifierInputCount * 1000).toFixed(3)} mV`
+          : 'NaN mV';
+      $('realtimeLiftForceCaptureAverage').textContent =
+        capture.liftForceNewtonsCount > 0
+          ? `${(capture.liftForceNewtonsSum /
+              capture.liftForceNewtonsCount * 101.9716).toFixed(3)} gf`
+          : 'NaN gf';
+      $('realtimeDragForceCaptureAverage').textContent =
+        capture.dragForceNewtonsCount > 0
+          ? `${(capture.dragForceNewtonsSum /
+              capture.dragForceNewtonsCount * 101.9716).toFixed(3)} gf`
+          : 'NaN gf';
+      $('realtimeLiftAmplifierCaptureCount').textContent =
+        String(capture.liftAmplifierInputCount);
+      $('realtimeDragAmplifierCaptureCount').textContent =
+        String(capture.dragAmplifierInputCount);
+      $('realtimeLiftForceCaptureCount').textContent =
+        String(capture.liftForceNewtonsCount);
+      $('realtimeDragForceCaptureCount').textContent =
+        String(capture.dragForceNewtonsCount);
       $('realtimeAverageStatus').textContent =
-        `Average of ${capture.count} paired readings collected over 5 seconds.`;
+        `Average of ${capture.count} paired readings collected over 10 seconds.`;
     }
 
     function cancelRealtimeAverageCapture(message) {
@@ -912,12 +1024,21 @@
       clearTimeout(realtimeAverageTimer);
       realtimeAverageTimer = null;
       realtimeAverageCapture = null;
+      sendRealtimeCalibrationPreference();
       $('realtimeAverageBtn').disabled = false;
-      $('realtimeAverageBtn').textContent = 'Capture 5-second average';
+      $('realtimeAverageBtn').textContent = 'Capture 10-second average';
       $('realtimeLiftAverage').textContent = '—';
       $('realtimeDragAverage').textContent = '—';
+      $('realtimeLiftAmplifierCaptureAverage').textContent = '—';
+      $('realtimeDragAmplifierCaptureAverage').textContent = '—';
+      $('realtimeLiftForceCaptureAverage').textContent = '—';
+      $('realtimeDragForceCaptureAverage').textContent = '—';
       $('realtimeLiftAverageCounts').textContent = '—';
       $('realtimeDragAverageCounts').textContent = '—';
+      $('realtimeLiftAmplifierCaptureCount').textContent = '—';
+      $('realtimeDragAmplifierCaptureCount').textContent = '—';
+      $('realtimeLiftForceCaptureCount').textContent = '—';
+      $('realtimeDragForceCaptureCount').textContent = '—';
       $('realtimeAverageStatus').textContent = message;
     }
 
@@ -987,7 +1108,7 @@
       if (value === null || !Number.isFinite(Number(value))) return '—';
       const force = Number(value);
       if (unit === 'lbf') return `${(force * 0.224809).toFixed(3)} lbf`;
-      if (unit === 'g') return `${(force * 101.9716).toFixed(1)} gf`;
+      if (unit === 'g') return `${(force * 101.9716).toFixed(3)} gf`;
       return `${force.toFixed(3)} N`;
     }
 
@@ -1003,46 +1124,171 @@
     function renderRealtimeCalibratedForce() {
       const enabled = $('realtimeShowForce').checked;
       $('realtimeCalibratedForces').hidden = !enabled;
+      $('realtimeAmplifierInputs').hidden = !enabled;
       if (!enabled) {
+        resetRealtimeCalibrationAverages();
+        $('realtimeLiftAmplifierInput').textContent = '—';
+        $('realtimeDragAmplifierInput').textContent = '—';
         $('realtimeCalibrationStatus').textContent = 'Calibrated force display is off.';
         return;
       }
 
       const data = latestRealtimeData;
       if (!data) {
+        resetRealtimeCalibrationAverages();
         $('realtimeLiftForce').textContent = '—';
         $('realtimeDragForce').textContent = '—';
+        $('realtimeLiftAmplifierInput').textContent = '—';
+        $('realtimeDragAmplifierInput').textContent = '—';
         $('realtimeCalibrationStatus').textContent =
           'Waiting for live readings and the selected calibration…';
         return;
       }
-      if (!data.forceCalibrationReady) {
+      if (data.forceCalibrationReady === undefined ||
+          data.calibratedForceRequested === undefined) {
+        $('realtimeLiftAmplifierInput').textContent = 'NaN mV';
+        $('realtimeDragAmplifierInput').textContent = 'NaN mV';
         $('realtimeLiftForce').textContent = '—';
         $('realtimeDragForce').textContent = '—';
         $('realtimeCalibrationStatus').textContent =
-          `No valid force calibration for ${data.calibrationTeam || 'the selected team'} · ${data.calibrationObject || 'selected object'}.`;
+          'The ESP32 firmware does not provide live calibration data. Update firmware as well as the filesystem image.';
+        return;
+      }
+      if (data.calibrationTeam !== ($('team').value || '') ||
+          data.calibrationObject !== $('object').value) {
+        resetRealtimeCalibrationAverages();
+        $('realtimeLiftAmplifierInput').textContent = '—';
+        $('realtimeDragAmplifierInput').textContent = '—';
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
+        $('realtimeCalibrationStatus').textContent =
+          'Synchronizing the selected team and test object…';
+        return;
+      }
+      if (!data.calibrationTeam) {
+        resetRealtimeCalibrationAverages();
+        $('realtimeLiftAmplifierInput').textContent = '—';
+        $('realtimeDragAmplifierInput').textContent = '—';
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
+        $('realtimeCalibrationStatus').textContent =
+          'Select a team in Test Setup before showing calibrated force.';
+        return;
+      }
+      if (!data.calibratedForceRequested) {
+        resetRealtimeCalibrationAverages();
+        $('realtimeLiftAmplifierInput').textContent = 'NaN mV';
+        $('realtimeDragAmplifierInput').textContent = 'NaN mV';
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
+        $('realtimeCalibrationStatus').textContent =
+          'Waiting for the live calibration calculation…';
         return;
       }
 
-      const lift = Number(data.liftForceNewtons);
-      const drag = Number(data.dragForceNewtons);
-      $('realtimeLiftForce').textContent = Number.isFinite(lift)
-        ? `${(lift * 101.9716).toFixed(1)} gf`
-        : '—';
-      $('realtimeDragForce').textContent = Number.isFinite(drag)
-        ? `${(drag * 101.9716).toFixed(1)} gf`
-        : '—';
-      $('realtimeCalibrationStatus').textContent =
-        Number.isFinite(lift) && Number.isFinite(drag)
-          ? `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration.`
-          : 'One or more readings are outside the saved calibration range.';
+      const realtimeAverages =
+        updateRealtimeCalibrationAverages(data);
+      $('realtimeLiftAmplifierInput').textContent =
+        Number.isFinite(realtimeAverages.lift)
+          ? `${(realtimeAverages.lift * 1000).toFixed(3)} mV`
+          : 'NaN mV';
+      $('realtimeDragAmplifierInput').textContent =
+        Number.isFinite(realtimeAverages.drag)
+          ? `${(realtimeAverages.drag * 1000).toFixed(3)} mV`
+          : 'NaN mV';
+
+      const liftForceNewtons = realtimeAverages.liftForceNewtons;
+      const dragForceNewtons = realtimeAverages.dragForceNewtons;
+      const liftIsValid = Number.isFinite(liftForceNewtons);
+      const dragIsValid = Number.isFinite(dragForceNewtons);
+      $('realtimeLiftForce').textContent = liftIsValid
+        ? `${(liftForceNewtons * 101.9716).toFixed(3)} gf`
+        : 'NaN gf';
+      $('realtimeDragForce').textContent = dragIsValid
+        ? `${(dragForceNewtons * 101.9716).toFixed(3)} gf`
+        : 'NaN gf';
+      if (liftIsValid && dragIsValid) {
+        $('realtimeCalibrationStatus').textContent =
+          `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration.`;
+      } else {
+        const unavailableChannels = [
+          liftIsValid ? '' : 'lift',
+          dragIsValid ? '' : 'drag'
+        ].filter(Boolean).join(' and ');
+        $('realtimeCalibrationStatus').textContent =
+          `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration; ${unavailableChannels} returned a non-numeric result.`;
+      }
+    }
+
+    function resetRealtimeCalibrationAverages() {
+      amplifierInputAverageSamples = { lift: [], drag: [] };
+      calibratedForceAverageSamples = { lift: [], drag: [] };
+      lastRealtimeCalibrationSequence = null;
+      realtimeCalibrationAverageSelection = '';
+    }
+
+    function updateRealtimeCalibrationAverages(data) {
+      const selection = JSON.stringify([
+        data.calibrationTeam,
+        data.calibrationObject
+      ]);
+      if (selection !== realtimeCalibrationAverageSelection) {
+        amplifierInputAverageSamples = { lift: [], drag: [] };
+        calibratedForceAverageSamples = { lift: [], drag: [] };
+        lastRealtimeCalibrationSequence = null;
+        realtimeCalibrationAverageSelection = selection;
+      }
+
+      const now = Date.now();
+      if (data.sequence !== lastRealtimeCalibrationSequence) {
+        lastRealtimeCalibrationSequence = data.sequence;
+        ['lift', 'drag'].forEach(channel => {
+          const value = Number(data[`${channel}AmplifierInputVolts`]);
+          if (Number.isFinite(value)) {
+            amplifierInputAverageSamples[channel].push({ time: now, value });
+          }
+          const force = data[`${channel}ForceNewtons`];
+          if (force !== null && force !== undefined &&
+              Number.isFinite(Number(force))) {
+            calibratedForceAverageSamples[channel].push({
+              time: now,
+              value: Number(force)
+            });
+          }
+        });
+      }
+
+      const cutoff = now - 5000;
+      const averages = { liftForceNewtons: NaN, dragForceNewtons: NaN };
+      ['lift', 'drag'].forEach(channel => {
+        const inputSamples = amplifierInputAverageSamples[channel];
+        while (inputSamples.length > 0 && inputSamples[0].time < cutoff) {
+          inputSamples.shift();
+        }
+        averages[channel] = inputSamples.length > 0
+          ? inputSamples.reduce((sum, sample) => sum + sample.value, 0) /
+            inputSamples.length
+          : NaN;
+
+        const forceSamples = calibratedForceAverageSamples[channel];
+        while (forceSamples.length > 0 && forceSamples[0].time < cutoff) {
+          forceSamples.shift();
+        }
+        averages[`${channel}ForceNewtons`] = forceSamples.length > 0
+          ? forceSamples.reduce((sum, sample) => sum + sample.value, 0) /
+            forceSamples.length
+          : NaN;
+      });
+      return averages;
     }
 
     function sendRealtimeCalibrationPreference() {
       if (!realtimeSocket || realtimeSocket.readyState !== WebSocket.OPEN) return;
       realtimeSocket.send(JSON.stringify({
+        team: $('team').value,
         object: $('object').value,
-        showCalibratedForce: $('realtimeShowForce').checked
+        showCalibratedForce: $('realtimeShowForce').checked,
+        captureCalibratedAverage: Boolean(realtimeAverageCapture)
       }));
     }
 
@@ -1265,6 +1511,7 @@
         });
         select.value = selected;
         $('calibrationTeam').textContent = selected || 'No team selected';
+        sendRealtimeCalibrationPreference();
         if (selected) refreshCalibration();
       } catch (error) {
         $('setupMessage').textContent = `Could not load teams: ${error.message}`;
@@ -1279,6 +1526,7 @@
         $('calibrationStatus').textContent = 'Not calibrated';
         $('overviewCalibration').textContent = 'Not calibrated';
         $('forceStatus').textContent = 'Unavailable';
+        sendRealtimeCalibrationPreference();
         return;
       }
       try {
@@ -1288,6 +1536,7 @@
           body: JSON.stringify({ name })
         });
         $('calibrationTeam').textContent = name;
+        sendRealtimeCalibrationPreference();
         refreshCalibration();
         refreshStatus();
       } catch (error) {

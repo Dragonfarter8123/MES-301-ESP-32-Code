@@ -115,8 +115,11 @@ uint32_t testStartSequence = 0;
 uint32_t lastWifiAttemptAt = 0;
 uint32_t lastRealtimeInputSentAt = 0;
 uint32_t lastDisplayRefreshAt = 0;
+String realtimeCalibrationTeam;
 String realtimeCalibrationObject = "NACA 4424";
+bool realtimeSelectionReceived = false;
 bool realtimeForceEnabled = false;
+bool realtimeCaptureEnabled = false;
 bool wifiAddressPrinted = false;
 bool spiffsMounted = false;
 String pendingMeasurementBatch;
@@ -566,96 +569,41 @@ bool fitCalibrationPolynomial(const std::vector<CalibrationPoint> &points,
   return false;
 }
 
-bool solveAmplifierPolynomial(const AmplifierCalibration::Point *points,
-                              size_t count, uint8_t degree,
-                              CalibrationPolynomial &polynomial) {
+bool fitAmplifierLine(const AmplifierCalibration::Point *points,
+                      size_t count, CalibrationPolynomial &polynomial) {
+  if (!validAmplifierCalibration(points, count)) return false;
   const double minimumInput = points[0].inputVolts;
   const double maximumInput = points[count - 1].inputVolts;
   if (maximumInput <= minimumInput) return false;
+
   polynomial.center = (minimumInput + maximumInput) * 0.5;
   polynomial.scale = (maximumInput - minimumInput) * 0.5;
-  for (double &coefficient : polynomial.coefficients) coefficient = 0.0;
-
-  double sums[5] = {};
-  double weightedSums[3] = {};
+  double sumX = 0.0;
+  double sumY = 0.0;
+  double sumXX = 0.0;
+  double sumXY = 0.0;
   for (size_t i = 0; i < count; ++i) {
     const double x =
         (points[i].inputVolts - polynomial.center) / polynomial.scale;
-    double power = 1.0;
-    for (uint8_t exponent = 0; exponent <= degree * 2; ++exponent) {
-      sums[exponent] += power;
-      if (exponent <= degree) {
-        weightedSums[exponent] += points[i].adcOutputVolts * power;
-      }
-      power *= x;
-    }
+    const double y = points[i].adcOutputVolts;
+    sumX += x;
+    sumY += y;
+    sumXX += x * x;
+    sumXY += x * y;
   }
 
-  double matrix[3][4] = {};
-  for (uint8_t row = 0; row <= degree; ++row) {
-    for (uint8_t column = 0; column <= degree; ++column) {
-      matrix[row][column] = sums[row + column];
-    }
-    matrix[row][degree + 1] = weightedSums[row];
-  }
-  for (uint8_t column = 0; column <= degree; ++column) {
-    uint8_t pivot = column;
-    for (uint8_t row = column + 1; row <= degree; ++row) {
-      if (fabs(matrix[row][column]) > fabs(matrix[pivot][column])) {
-        pivot = row;
-      }
-    }
-    if (fabs(matrix[pivot][column]) < 1e-12) return false;
-    if (pivot != column) {
-      for (uint8_t entry = column; entry <= degree + 1; ++entry) {
-        const double value = matrix[column][entry];
-        matrix[column][entry] = matrix[pivot][entry];
-        matrix[pivot][entry] = value;
-      }
-    }
-    const double divisor = matrix[column][column];
-    for (uint8_t entry = column; entry <= degree + 1; ++entry) {
-      matrix[column][entry] /= divisor;
-    }
-    for (uint8_t row = 0; row <= degree; ++row) {
-      if (row == column) continue;
-      const double factor = matrix[row][column];
-      for (uint8_t entry = column; entry <= degree + 1; ++entry) {
-        matrix[row][entry] -= factor * matrix[column][entry];
-      }
-    }
-  }
-  for (uint8_t coefficient = 0; coefficient <= degree; ++coefficient) {
-    polynomial.coefficients[coefficient] =
-        matrix[coefficient][degree + 1];
-  }
-  return true;
-}
+  const double divisor = count * sumXX - sumX * sumX;
+  if (fabs(divisor) < 1e-12) return false;
+  polynomial.coefficients[1] =
+      (count * sumXY - sumX * sumY) / divisor;
+  polynomial.coefficients[0] =
+      (sumY - polynomial.coefficients[1] * sumX) / count;
+  polynomial.coefficients[2] = 0.0;
 
-bool fitAmplifierPolynomial(const AmplifierCalibration::Point *points,
-                            size_t count,
-                            CalibrationPolynomial &polynomial) {
-  if (!validAmplifierCalibration(points, count)) return false;
+  const double slope = polynomial.coefficients[1] / polynomial.scale;
   const double expectedDirection =
       points[count - 1].adcOutputVolts > points[0].adcOutputVolts ? 1.0 : -1.0;
-  const uint8_t firstDegree = count >= 3 ? 2 : 1;
-  for (int degree = firstDegree; degree >= 1; --degree) {
-    if (!solveAmplifierPolynomial(points, count,
-                                  static_cast<uint8_t>(degree), polynomial)) {
-      continue;
-    }
-    const double derivativeAtMinimum =
-        polynomial.coefficients[1] -
-        2.0 * polynomial.coefficients[2];
-    const double derivativeAtMaximum =
-        polynomial.coefficients[1] +
-        2.0 * polynomial.coefficients[2];
-    if (expectedDirection * derivativeAtMinimum > 1e-9 &&
-        expectedDirection * derivativeAtMaximum > 1e-9) {
-      return true;
-    }
-  }
-  return false;
+  return isfinite(slope) && expectedDirection * slope > 1e-9;
 }
 
 bool amplifierCalibrationLoaded(bool lift) {
@@ -663,41 +611,26 @@ bool amplifierCalibrationLoaded(bool lift) {
   const AmplifierCalibration::Point *points =
       amplifierCalibrationPoints(lift, count);
   CalibrationPolynomial polynomial;
-  return fitAmplifierPolynomial(points, count, polynomial);
+  return fitAmplifierLine(points, count, polynomial);
 }
 
 bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
                                   float &inputVolts) {
+  if (!isfinite(adcOutputVolts)) return false;
   size_t count = 0;
   const AmplifierCalibration::Point *points =
       amplifierCalibrationPoints(lift, count);
-  if (!isfinite(adcOutputVolts)) return false;
   CalibrationPolynomial polynomial;
-  if (!fitAmplifierPolynomial(points, count, polynomial)) return false;
+  if (!fitAmplifierLine(points, count, polynomial)) return false;
 
-  double lowerInput = points[0].inputVolts;
-  double upperInput = points[count - 1].inputVolts;
-  const double lowerOutput =
-      evaluateCalibrationPolynomial(polynomial, lowerInput);
-  const double upperOutput =
-      evaluateCalibrationPolynomial(polynomial, upperInput);
-  if (adcOutputVolts < min(lowerOutput, upperOutput) ||
-      adcOutputVolts > max(lowerOutput, upperOutput)) {
+  const double slope =
+      polynomial.coefficients[1] / polynomial.scale;
+  const double offset =
+      polynomial.coefficients[0] - slope * polynomial.center;
+  if (!isfinite(slope) || fabs(slope) < 1e-12 || !isfinite(offset)) {
     return false;
   }
-  const bool outputIncreasing = upperOutput > lowerOutput;
-  for (uint8_t iteration = 0; iteration < 32; ++iteration) {
-    const double middleInput = (lowerInput + upperInput) * 0.5;
-    const double middleOutput =
-        evaluateCalibrationPolynomial(polynomial, middleInput);
-    if ((outputIncreasing && middleOutput < adcOutputVolts) ||
-        (!outputIncreasing && middleOutput > adcOutputVolts)) {
-      lowerInput = middleInput;
-    } else {
-      upperInput = middleInput;
-    }
-  }
-  inputVolts = static_cast<float>((lowerInput + upperInput) * 0.5);
+  inputVolts = static_cast<float>((adcOutputVolts - offset) / slope);
   return isfinite(inputVolts);
 }
 
@@ -708,14 +641,6 @@ float calibratedForceFromVoltage(
   CalibrationPolynomial voltageFromWeight;
   if (!fitCalibrationPolynomial(points, lift, true, weightFromVoltage) ||
       !fitCalibrationPolynomial(points, lift, false, voltageFromWeight)) {
-    return NAN;
-  }
-  const double firstVoltage =
-      lift ? points.front().liftVolts : points.front().dragVolts;
-  const double lastVoltage =
-      lift ? points.back().liftVolts : points.back().dragVolts;
-  if (voltage < min(firstVoltage, lastVoltage) ||
-      voltage > max(firstVoltage, lastVoltage)) {
     return NAN;
   }
   const double zeroVoltage =
@@ -755,6 +680,13 @@ void handleRealtimeInputSocketEvent(AsyncWebSocket *,
                                     AsyncWebSocketClient *client,
                                     AwsEventType type, void *arg,
                                     uint8_t *data, size_t length) {
+  if (type == WS_EVT_DISCONNECT) {
+    if (lockState()) {
+      realtimeCaptureEnabled = false;
+      unlockState();
+    }
+    return;
+  }
   if (type != WS_EVT_DATA || client == nullptr || arg == nullptr) return;
 
   const auto *frame = static_cast<AwsFrameInfo *>(arg);
@@ -769,19 +701,31 @@ void handleRealtimeInputSocketEvent(AsyncWebSocket *,
     client->text("{\"error\":\"Invalid real-time calibration setting\"}");
     return;
   }
+  const char *teamName = document["team"] | "";
   const char *object = document["object"] | "";
   const bool showCalibratedForce =
       document["showCalibratedForce"] | false;
-  if (!validCalibrationObject(String(object))) {
-    client->text("{\"error\":\"Select a supported test object\"}");
+  const bool captureCalibratedAverage =
+      document["captureCalibratedAverage"] | false;
+  if (strlen(teamName) > MaxTeamNameLength ||
+      !validCalibrationObject(String(object))) {
+    client->text("{\"error\":\"Select a valid team and supported test object\"}");
     return;
   }
   if (!lockState()) {
     client->text("{\"error\":\"Calibration state is unavailable\"}");
     return;
   }
+  if (teamName[0] != '\0' && findTeam(String(teamName)) == nullptr) {
+    unlockState();
+    client->text("{\"error\":\"The selected team does not exist on the ESP32\"}");
+    return;
+  }
+  realtimeCalibrationTeam = teamName;
   realtimeCalibrationObject = object;
+  realtimeSelectionReceived = true;
   realtimeForceEnabled = showCalibratedForce;
+  realtimeCaptureEnabled = captureCalibratedAverage;
   unlockState();
 }
 
@@ -1291,17 +1235,27 @@ void broadcastRealtimeInputs() {
   String calibrationTeam;
   String calibrationObject;
   bool forceCalibrationReadyForRealtime = false;
+  bool forceDisplayRequested = false;
   bool calculateCalibratedForce = false;
   float liftForceNewtons = NAN;
   float dragForceNewtons = NAN;
+  float liftAmplifierInputVolts = NAN;
+  float dragAmplifierInputVolts = NAN;
   if (lockState()) {
-    calibrationTeam = currentTeam;
+    calibrationTeam =
+        realtimeSelectionReceived ? realtimeCalibrationTeam : currentTeam;
     calibrationObject = realtimeCalibrationObject;
-    const TeamRecord *team = findTeam(currentTeam);
+    const TeamRecord *team = findTeam(calibrationTeam);
     forceCalibrationReadyForRealtime =
         forceCalibrationReady(team, calibrationObject);
-    calculateCalibratedForce = realtimeForceEnabled;
+    forceDisplayRequested = realtimeForceEnabled;
+    calculateCalibratedForce =
+        realtimeForceEnabled || realtimeCaptureEnabled;
     if (calculateCalibratedForce) {
+      amplifierInputVoltageFromAdc(
+          readings.lift.volts, true, liftAmplifierInputVolts);
+      amplifierInputVoltageFromAdc(
+          readings.drag.volts, false, dragAmplifierInputVolts);
       liftForceNewtons = calibratedForceNewtons(
           team, calibrationObject, readings.lift.volts, true);
       dragForceNewtons = calibratedForceNewtons(
@@ -1312,6 +1266,7 @@ void broadcastRealtimeInputs() {
   response["calibrationTeam"] = calibrationTeam;
   response["calibrationObject"] = calibrationObject;
   response["forceCalibrationReady"] = forceCalibrationReadyForRealtime;
+  response["calibratedForceRequested"] = forceDisplayRequested;
   if (calculateCalibratedForce) {
     if (isfinite(liftForceNewtons)) {
       response["liftForceNewtons"] = liftForceNewtons;
@@ -1322,6 +1277,16 @@ void broadcastRealtimeInputs() {
       response["dragForceNewtons"] = dragForceNewtons;
     } else {
       response["dragForceNewtons"] = nullptr;
+    }
+    if (isfinite(liftAmplifierInputVolts)) {
+      response["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
+    } else {
+      response["liftAmplifierInputVolts"] = nullptr;
+    }
+    if (isfinite(dragAmplifierInputVolts)) {
+      response["dragAmplifierInputVolts"] = dragAmplifierInputVolts;
+    } else {
+      response["dragAmplifierInputVolts"] = nullptr;
     }
   }
 

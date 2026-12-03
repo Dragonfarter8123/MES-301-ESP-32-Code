@@ -44,8 +44,11 @@ and safety notes.
 The ESP32 reads the ADS1115 channels sequentially, converts counts to volts,
 and filters each channel before test logging. The dashboard can show live
 amplifier-output voltage and ADC counts over a WebSocket, plot a rolling
-30-second trace, and capture a five-second average from distinct valid paired
-readings. A capture displays average millivolts and average ADC counts.
+30-second trace, and show trailing five-second averages for inferred
+amplifier-input voltage and calibrated force. Operators can capture a
+ten-second average from distinct valid paired readings, including amplifier
+output voltage, ADC counts, inferred amplifier-input voltage, and calibrated
+force.
 
 Operators can create teams and calibrate lift and drag against known weights
 for either test object. Calibration is stored on the ESP32 in SPIFFS. During a
@@ -73,11 +76,14 @@ to force. Cascaded mode stores the load-cell force-to-pre-amplifier-voltage
 curve per team/object and uses separate hardcoded lift and drag
 amplifier-input-to-ADC-output curves from
 [AmplifierCalibration.h](./include/AmplifierCalibration.h). At measurement
-time, the firmware first inverts the amplifier curve to recover the
-pre-amplifier load-cell voltage, then applies the load-cell curve. The new
+time, the firmware fits a line to the amplifier input/output voltage points,
+then inverts its slope and offset to recover the pre-amplifier load-cell
+voltage before applying the team/object load-cell curve. The Real-Time
+Measurement page displays this inferred amplifier input voltage. The new
 header contains the provided lift/drag measurements converted from millivolts
-to volts. Both amplifier curves use quadratic least-squares fits; cascaded
-force output is available only within the measured calibration ranges.
+to volts. Both amplifier curves use linear least-squares fits and extrapolate
+beyond measured outputs. Extrapolated readings are less reliable and should be
+checked against known loads.
 
 The default sweep is 21, 26, 31, and 36 mph. Each step waits for the configured
 tunnel settling time, then advances when calibrated readings meet the

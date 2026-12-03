@@ -73,13 +73,16 @@ Voltages must be strictly monotonic for each sensor. With three or more
 load-cell points, the firmware fits a monotonic quadratic least-squares curve;
 with two points, or when a quadratic fit would reverse direction, it uses a
 linear least-squares fit. It estimates the zero-load voltage and balances the
-force output before converting grams to Newtons. Amplifier curves are checked
-for finite, strictly monotonic points and fit with a quadratic least-squares
-curve (falling back to linear least squares if the quadratic fit would reverse
-direction). The firmware numerically inverts that fitted curve only within
-the measured input range; values outside the calibration range are unavailable
-rather than extrapolated. The supplied amplifier points produce an R-squared
-of about 0.9999919 for lift and 0.9999902 for drag.
+force output before converting grams to Newtons. The load-cell curve is
+evaluated beyond its measured voltage points instead of imposing a runtime
+range cutoff. Amplifier curves are checked for finite, strictly monotonic
+points and fit with linear least squares. The firmware calculates the slope
+and offset from amplifier input-to-output voltage points, then inverts that
+line against the live ADS1115 output voltage to recover the input voltage.
+The Real-Time Measurement page displays this inferred amplifier input voltage
+alongside calibrated force. The line extends beyond measured amplifier
+outputs; extrapolated force is less reliable than interpolation, so validate
+it with known loads. The supplied amplifier points have an R-squared near 1.
 Calibration only describes the data supplied by the operator; validate the
 sensor, loads, and units physically. Existing team-only calibration records
 are preserved under the default object, NACA 4424, and Standard mode because
@@ -126,7 +129,7 @@ a dedicated WebSocket while open and graphs raw lift/drag amplifier-output
 voltages over a rolling 30-second window. Its optional calibrated-force
 display uses the selected team's calibration for the selected test object and
 shows force in grams-force (gf); values are unavailable when calibration is
-missing or a reading is outside its calibrated range. The Overview card has an
+missing or the curve calculation is invalid. The Overview card has an
 independent force-unit selector for grams-force, newtons, or pounds-force.
 These display choices do not change calibration data or test calculations.
 The **Run Test** page shows filtered readings collected during a test run.

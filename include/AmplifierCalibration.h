@@ -8,9 +8,9 @@ struct Point {
   float adcOutputVolts;
 };
 
-// Measured calibration pairs, converted from mV to V. Keep inputs ascending
-// and outputs strictly monotonic; the firmware fits a quadratic least-squares
-// curve and inverts it over this measured input range.
+// Measured input/output voltage pairs, converted from mV to V. Keep inputs
+// ascending and outputs strictly monotonic; firmware fits a line and inverts
+// its slope and offset to recover the amplifier input from the ADC output.
 constexpr Point LiftCurve[] = {
     {0.000429f, 1.002806f}, {0.001561f, 1.117617f},
     {0.002306f, 1.195543f}, {0.003419f, 1.308401f},
