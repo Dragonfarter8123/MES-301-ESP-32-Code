@@ -15,6 +15,7 @@
 
 #include "Calculations.h"
 #include "Config.h"
+#include "DacCalibration.h"
 #include "Display.h"
 #include "ESP10_Inputs.h"
 #include "AmplifierCalibration.h"
@@ -438,6 +439,7 @@ bool writeAmplifierCalibration(
     const std::vector<AmplifierCalibration::Point> &liftPoints,
     const std::vector<AmplifierCalibration::Point> &dragPoints) {
   JsonDocument document;
+  document["dacTransferVersion"] = DacCalibration::TransferDataVersion;
   JsonArray lift = document["lift"].to<JsonArray>();
   JsonArray drag = document["drag"].to<JsonArray>();
   for (const AmplifierCalibration::Point &point : liftPoints) {
@@ -498,9 +500,13 @@ void loadAmplifierCalibration() {
   JsonDocument document;
   const DeserializationError error = deserializeJson(document, file);
   file.close();
-  if (error || !document["lift"].is<JsonArray>() ||
+  const unsigned dacTransferVersion =
+      document["dacTransferVersion"] | 0U;
+  if (error || dacTransferVersion != DacCalibration::TransferDataVersion ||
+      !document["lift"].is<JsonArray>() ||
       !document["drag"].is<JsonArray>()) {
-    Serial.println("ERROR: Saved amplifier calibration is invalid.");
+    Serial.println(
+        "ERROR: Saved amplifier calibration is invalid or predates the DAC transfer correction; rerun amplifier calibration.");
     return;
   }
 
@@ -901,6 +907,18 @@ void addTunnelStatus(JsonDocument &response) {
     response["commandedVoltage"] = status.commandedDacVoltage;
   } else {
     response["commandedVoltage"] = nullptr;
+  }
+  if (isfinite(status.dacInputCommandMillivolts)) {
+    response["dacInputCommandMillivolts"] =
+        status.dacInputCommandMillivolts;
+  } else {
+    response["dacInputCommandMillivolts"] = nullptr;
+  }
+  if (isfinite(status.calibratedOutputMillivolts)) {
+    response["calibratedOutputMillivolts"] =
+        status.calibratedOutputMillivolts;
+  } else {
+    response["calibratedOutputMillivolts"] = nullptr;
   }
   response["commandAccepted"] = status.commandAccepted;
   response["outputVoltageVerified"] = status.outputVoltageVerified;
@@ -1357,8 +1375,18 @@ void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
                 "Each point must contain at least five valid ADS1115 pairs across the 0–10 V, 1 V-step sweep.");
       return;
     }
+    uint16_t dacInputCommandMillivolts = 0;
+    float calibratedOutputMillivolts = NAN;
+    if (!getDACCalibrationForOutputMillivolts(
+            dacVoltage * 1000.0f, dacInputCommandMillivolts,
+            calibratedOutputMillivolts)) {
+      sendError(request, 400,
+                "Could not calculate the DAC-calibrated amplifier input.");
+      return;
+    }
     const float calculatedInput =
-        dacVoltage * AmplifierCalibration::DividerRatio;
+        calibratedOutputMillivolts / 1000.0f *
+        AmplifierCalibration::DividerRatio;
     liftPoints.push_back({calculatedInput, liftOutput});
     dragPoints.push_back({calculatedInput, dragOutput});
     ++pointIndex;

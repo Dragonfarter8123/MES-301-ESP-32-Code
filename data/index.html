@@ -442,9 +442,9 @@
           <div class="notice">Bench testing only. Leave the H-6910 disconnected. DAC output voltage is not read back by the ESP32; verify VOUT0 with a multimeter. Select <strong>Internal Testing</strong> again to hide this tab.</div>
           <div class="form-grid two">
             <div>
-              <label for="dacTestVoltage">VOUT0 command (volts)</label>
-              <input id="dacTestVoltage" type="number" min="0" max="10" step="0.001" value="0" required>
-              <div class="muted">DFR0971 output range: 0–10 V · 1 mV increments (0.001 V).</div>
+              <label for="dacTestVoltage">VOUT0 target output (mV)</label>
+              <input id="dacTestVoltage" type="number" min="0" max="10000" step="1" value="0" required>
+              <div class="muted">DFR0971 output range: 0–10,000 mV · 1 mV target increments with DAC transfer correction.</div>
             </div>
             <div>
               <label>DAC status</label>
@@ -489,7 +489,7 @@
           <div class="muted" id="amplifierCalibrationStatus">Loading saved calibration…</div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>DAC command (V)</th><th>Calculated amplifier input (V)</th><th>Lift ADS output (V)</th><th>Drag ADS output (V)</th></tr></thead>
+              <thead><tr><th>Calibrated DAC output (mV)</th><th>Calculated amplifier input (mV)</th><th>Lift ADS output (mV)</th><th>Drag ADS output (mV)</th></tr></thead>
               <tbody id="amplifierCalibrationRows"></tbody>
             </table>
           </div>
@@ -618,8 +618,18 @@
 
     function updateDacTestStatus(status) {
       const voltage = status.commandedVoltage;
+      const dacInputMillivolts = status.dacInputCommandMillivolts;
+      const calibratedOutputMillivolts =
+        status.calibratedOutputMillivolts;
+      const dacInputAvailable = dacInputMillivolts !== null &&
+        Number.isFinite(Number(dacInputMillivolts));
+      const calibratedOutputAvailable =
+        calibratedOutputMillivolts !== null &&
+        Number.isFinite(Number(calibratedOutputMillivolts));
       $('dacTestStatus').textContent = status.benchTestActive
-        ? `Bench command active · ${voltage === null ? 'voltage unreported' : `${Number(voltage).toFixed(3)} V commanded`}`
+        ? `Bench command active · ${voltage === null ? 'target unreported' : `${Math.round(Number(voltage) * 1000)} mV target`}` +
+          `${dacInputAvailable ? ` · DAC input ${Math.round(Number(dacInputMillivolts))} mV` : ''}` +
+          `${calibratedOutputAvailable ? ` · calibrated output estimate ${Number(calibratedOutputMillivolts).toFixed(1)} mV` : ''}`
         : status.dacConnected
           ? 'DAC connected · no active bench command'
           : 'DAC connection not confirmed';
@@ -646,15 +656,19 @@
     async function setDacTestVoltage() {
       const input = $('dacTestVoltage');
       if (!input.reportValidity()) return;
+      const targetMillivolts = Number(input.value);
       try {
         const status = await requestJson(API.dacOutput, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ voltage: Number(input.value) })
+          body: JSON.stringify({ voltage: targetMillivolts / 1000 })
         });
         updateDacTestStatus(status);
+        const calibratedInput = Number(status.dacInputCommandMillivolts);
+        const calibratedOutput =
+          Number(status.calibratedOutputMillivolts);
         $('dacTestMessage').textContent =
-          `DAC command accepted: ${Number(status.commandedVoltage).toFixed(3)} V. Measure VOUT0 with a multimeter; the ESP32 cannot verify it.`;
+          `Target ${targetMillivolts} mV accepted; DAC input command ${Number.isFinite(calibratedInput) ? `${Math.round(calibratedInput)} mV` : 'unreported'}; calibrated output estimate ${Number.isFinite(calibratedOutput) ? `${calibratedOutput.toFixed(1)} mV` : 'unreported'}. Verify VOUT0 with a multimeter; the ESP32 cannot measure it.`;
       } catch (error) {
         $('dacTestMessage').textContent =
           `Could not set DAC output: ${error.message}`;
@@ -684,11 +698,13 @@
       const count = Math.min(lift.length, drag.length);
       for (let index = 0; index < count; index++) {
         const row = document.createElement('tr');
+        const amplifierInputMillivolts =
+          Number(lift[index].inputVolts) * 1000;
         const values = [
-          Number(lift[index].inputVolts) / dividerRatio,
-          Number(lift[index].inputVolts),
-          Number(lift[index].adcOutputVolts),
-          Number(drag[index].adcOutputVolts)
+          amplifierInputMillivolts / dividerRatio,
+          amplifierInputMillivolts,
+          Number(lift[index].adcOutputVolts) * 1000,
+          Number(drag[index].adcOutputVolts) * 1000
         ];
         values.forEach(value => {
           const cell = document.createElement('td');
