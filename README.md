@@ -6,6 +6,9 @@ amplifier output is read single-ended on ADS1115 A3 and the drag output on A0.
 Both amplifier outputs are referenced to common ground. Verify each installed
 amplifier's model, gain, and zero-load output offset against the hardware.
 
+For the circuit overview, development history, setbacks, and verification
+status, see [PROJECT_SUMMARY.md](./PROJECT_SUMMARY.md).
+
 ## Files and settings
 
 - `src/main.cpp` calls the input, processing, and server modules.
@@ -20,6 +23,8 @@ amplifier's model, gain, and zero-load output offset against the hardware.
 - `data/index.html` is the dashboard uploaded to SPIFFS.
 - `include/Config.h` holds hardware, sampling, calibration, speed-range, and
   stabilization settings.
+- `include/AmplifierCalibration.h` holds hardcoded amplifier input-to-ADC
+  transfer curves used by cascaded calibration.
 
 Create `include/WiFiSecrets.h` locally (it is ignored by Git):
 
@@ -49,19 +54,32 @@ reference also need to be verified against the actual hardware.
 
 Create teams in the dashboard; team names and the selected team are saved in
 SPIFFS (`/station.json`) and survive restart or power loss. Calibration is
-stored independently for each team and test object. Select a team and object,
-then enter a known weight range that brackets zero and the lift/drag output
-voltages for each weight. Voltage values must be strictly monotonic for each
-sensor. With three or more points, the firmware fits a monotonic quadratic
-least-squares curve for each sensor; with two points, or when a quadratic fit
-would reverse direction, it uses a linear least-squares fit. It also fits the
-voltage-versus-weight curve to estimate the zero-load voltage and balances
-the force output before converting grams to Newtons. Readings outside the
-calibrated voltage range are unavailable rather than extrapolated. Calibration
-only describes the data supplied by the operator; validate the sensor, loads,
-and units physically. Existing team-only calibration records are preserved
-under the default object, NACA 4424, because the older storage format did not
-record an object association.
+stored independently for each team and test object. The Calibration page
+supports two methods:
+
+- **Standard:** Enter the ADS1115 amplifier-output voltage measured at each
+  known load. A single curve converts system output voltage directly to force.
+  Existing saved calibration data remains in this mode.
+- **Load cell + amplifier curves:** Enter the load-cell voltage measured
+  before amplification at each known load. The hardcoded
+  `include/AmplifierCalibration.h` curves map amplifier input voltage to ADC
+  output voltage; measurement reverses that mapping first, then applies the
+  team/object load-cell curve to calculate force. Add measured points for both
+  amplifier channels to that header before this mode can produce force.
+
+Select a team and object, then enter a known weight range that brackets zero.
+Voltages must be strictly monotonic for each sensor. With three or more
+load-cell points, the firmware fits a monotonic quadratic least-squares curve;
+with two points, or when a quadratic fit would reverse direction, it uses a
+linear least-squares fit. It estimates the zero-load voltage and balances the
+force output before converting grams to Newtons. Amplifier curves are checked
+for finite, strictly monotonic points and use bounded linear interpolation;
+values outside either calibration range are unavailable rather than
+extrapolated. No amplifier calibration values are assumed or fabricated.
+Calibration only describes the data supplied by the operator; validate the
+sensor, loads, and units physically. Existing team-only calibration records
+are preserved under the default object, NACA 4424, and Standard mode because
+the older storage format did not record an object association.
 Generated calibration weights are editable row by row before saving; the
 weights must remain increasing and include zero.
 The Calibration page can also download the selected team's current
@@ -101,10 +119,11 @@ a dedicated WebSocket while open and graphs raw lift/drag amplifier-output
 voltages over a rolling 30-second window. The **Run Test** page shows filtered
 readings collected during a test run.
 Test CSV downloads use one header and one row per sample. Each row repeats
-test setup values and includes raw and filtered ADC counts, raw and filtered
-amplifier-output voltages, calibrated lift/drag force in Newtons (blank when
-calibration is unavailable), display units, configured excitation, channels,
-and commanded speed setpoint. Test Setup also accepts each amplifier's gain
+test setup values—including the selected calibration mode—and includes raw
+and filtered ADC counts, raw and filtered amplifier-output voltages,
+calibrated lift/drag force in Newtons (blank when calibration is unavailable),
+display units, configured excitation, channels, and commanded speed setpoint.
+Test Setup also accepts each amplifier's gain
 and measured zero-load output offset. When both values are provided, the CSV
 includes unfiltered and filtered load-cell differential input voltage relative
 to zero load, calculated as `(amplifier output - zero-load output offset) /

@@ -333,7 +333,7 @@
             <span>Calibration status</span><span class="value" id="calibrationStatus">Unknown</span>
             <span>Force output</span><span class="value" id="forceStatus">Unavailable</span>
           </div>
-          <p>Current team: <strong id="calibrationTeam">No team selected</strong>. Calibration data is stored separately for each test object. Enter a known weight range that includes zero and record both sensor output voltages at each weight. Weights are entered in grams; a best-fit curve balances the zero reference.</p>
+          <p>Current team: <strong id="calibrationTeam">No team selected</strong>. Load-cell calibration is stored per team and test object. Weights are entered in grams; each calibration range must include zero.</p>
           <div>
             <label for="calibrationObject">Test object</label>
             <select id="calibrationObject" onchange="selectCalibrationObject(this.value)">
@@ -341,6 +341,15 @@
               <option>NACA 6412</option>
             </select>
           </div>
+          <div>
+            <label for="calibrationMode">Calibration method</label>
+            <select id="calibrationMode" onchange="selectCalibrationMode(this.value)">
+              <option value="standard">Standard: one combined curve</option>
+              <option value="cascaded">Load cell + amplifier curves</option>
+            </select>
+          </div>
+          <div class="notice" id="calibrationInstructions"></div>
+          <div class="notice" id="amplifierCalibrationStatus"></div>
           <div class="form-grid">
             <div><label for="startWeight">Start weight (g)</label><input id="startWeight" type="number" step="any" value="0" required></div>
             <div><label for="endWeight">End weight (g)</label><input id="endWeight" type="number" step="any" value="500" required></div>
@@ -351,7 +360,7 @@
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Known weight (g, editable)</th><th>Lift output (V)</th><th>Drag output (V)</th></tr></thead>
+              <thead><tr><th>Known weight (g, editable)</th><th id="calibrationLiftHeader">Lift ADC output (V)</th><th id="calibrationDragHeader">Drag ADC output (V)</th></tr></thead>
               <tbody id="calibrationRows"></tbody>
             </table>
           </div>
@@ -416,6 +425,7 @@
     let running = false;
     let startingTest = false;
     let calibrationLoaded = false;
+    let currentCalibrationMode = 'standard';
     let samples = [];
     let lastSequence = null;
     let measurementSocket = null;
@@ -1047,7 +1057,10 @@
         const calibrationText = calibrationLoaded ? 'Loaded' : 'Not calibrated';
         $('calibrationStatus').textContent = calibrationText;
         $('overviewCalibration').textContent = calibrationText;
-        $('forceStatus').textContent = calibrationLoaded ? 'Available' : 'Unavailable';
+        const forceReady = status.forceCalibrationReady !== undefined
+          ? Boolean(status.forceCalibrationReady)
+          : calibrationLoaded;
+        $('forceStatus').textContent = forceReady ? 'Available' : 'Unavailable';
         $('overviewSetpoint').textContent = Number(status.setpoint).toFixed(1);
         $('overviewTeam').textContent = status.team || '—';
         $('overviewObject').textContent = status.running ? status.object : '—';
@@ -1071,9 +1084,17 @@
           { cache: 'no-store' }
         );
         calibrationLoaded = Boolean(result.calibrationLoaded);
+        currentCalibrationMode = result.mode || 'standard';
+        $('calibrationMode').value = currentCalibrationMode;
+        updateCalibrationModeUI();
         $('calibrationStatus').textContent = calibrationLoaded ? 'Loaded' : 'Not calibrated';
         $('overviewCalibration').textContent = calibrationLoaded ? 'Loaded' : 'Not calibrated';
-        $('forceStatus').textContent = calibrationLoaded ? 'Available' : 'Unavailable';
+        const forceReady = result.forceCalibrationReady !== undefined
+          ? Boolean(result.forceCalibrationReady)
+          : calibrationLoaded;
+        $('forceStatus').textContent = forceReady ? 'Available' : 'Unavailable';
+        $('amplifierCalibrationStatus').textContent =
+          `Hardcoded amplifier curves — lift: ${result.liftAmplifierCalibrationLoaded ? 'ready' : 'not configured'}; drag: ${result.dragAmplifierCalibrationLoaded ? 'ready' : 'not configured'}.`;
         $('calibrationTeam').textContent = result.team || 'No team selected';
         $('calibrationRows').replaceChildren();
         if (result.points && result.points.length > 0) {
@@ -1084,7 +1105,9 @@
           buildCalibrationTable(result.points);
         }
         $('calibrationMessage').textContent = calibrationLoaded
-          ? `Calibration for ${object} loaded from ESP32 storage.`
+          ? (forceReady
+            ? `Calibration for ${object} loaded from ESP32 storage.`
+            : 'Load-cell points are saved, but force output is unavailable until both hardcoded amplifier curves are configured.')
           : `No calibration is saved for ${object} on this team yet.`;
       } catch (error) {
         $('calibrationMessage').textContent = `Could not load calibration: ${error.message}`;
@@ -1096,6 +1119,33 @@
       $('calibrationObject').value = object;
       refreshCalibration();
       refreshStatus();
+    }
+
+    function updateCalibrationModeUI() {
+      const cascaded = currentCalibrationMode === 'cascaded';
+      $('calibrationInstructions').textContent = cascaded
+        ? 'Enter the load-cell voltage before amplification for each known weight. During measurement, the hardcoded amplifier curve first converts ADS1115 output voltage back to amplifier input voltage; the team/object load-cell curve then converts that voltage to force.'
+        : 'Enter the ADS1115-measured amplifier output voltage for each known weight. This single curve calibrates the complete load-cell and amplifier system directly to force.';
+      $('calibrationLiftHeader').textContent = cascaded
+        ? 'Lift pre-amplifier input (V)'
+        : 'Lift ADC output (V)';
+      $('calibrationDragHeader').textContent = cascaded
+        ? 'Drag pre-amplifier input (V)'
+        : 'Drag ADC output (V)';
+    }
+
+    function selectCalibrationMode(mode) {
+      if (mode === currentCalibrationMode) return;
+      if ($('calibrationRows').rows.length > 0 &&
+          !window.confirm('Changing calibration method clears the visible table. Continue?')) {
+        $('calibrationMode').value = currentCalibrationMode;
+        return;
+      }
+      currentCalibrationMode = mode;
+      $('calibrationRows').replaceChildren();
+      updateCalibrationModeUI();
+      $('calibrationMessage').textContent =
+        'Build a new table and enter readings for this calibration method before saving.';
     }
 
     async function refreshTeams() {
@@ -1198,7 +1248,11 @@
           input.type = 'number';
           input.step = 'any';
           input.required = true;
-          input.setAttribute('aria-label', `${channel === 0 ? 'Lift' : 'Drag'} output at ${weight} grams`);
+          const sensor = channel === 0 ? 'Lift' : 'Drag';
+          const voltageKind = currentCalibrationMode === 'cascaded'
+            ? 'pre-amplifier input'
+            : 'ADC output';
+          input.setAttribute('aria-label', `${sensor} ${voltageKind} at ${weight} grams`);
           if (saved && Math.abs(saved.weightGrams - weight) < 0.001) {
             input.value = saved[key];
           }
@@ -1207,7 +1261,9 @@
         });
         rows.appendChild(row);
       }
-      $('calibrationMessage').textContent = 'Enter the measured lift and drag voltage at every listed weight.';
+      $('calibrationMessage').textContent = currentCalibrationMode === 'cascaded'
+        ? 'Enter the measured pre-amplifier load-cell input voltage for lift and drag at every weight.'
+        : 'Enter the measured ADS1115 amplifier-output voltage for lift and drag at every weight.';
     }
 
     async function saveCalibration() {
@@ -1236,6 +1292,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             object: $('object').value,
+            mode: currentCalibrationMode,
             startWeightGrams: points[0].weightGrams,
             endWeightGrams: points[points.length - 1].weightGrams,
             incrementGrams: Number($('incrementWeight').value),
@@ -1243,11 +1300,13 @@
           })
         });
         calibrationLoaded = Boolean(result.calibrationLoaded);
-        $('calibrationMessage').textContent =
-          `Saved ${result.pointCount} calibration points for ${result.team} / ${$('object').value} on the ESP32.`;
+        const forceReady = Boolean(result.forceCalibrationReady);
+        $('calibrationMessage').textContent = forceReady
+          ? `Saved ${result.pointCount} ${currentCalibrationMode} calibration points for ${result.team} / ${$('object').value} on the ESP32.`
+          : `Saved ${result.pointCount} load-cell points. Force output remains unavailable until both hardcoded amplifier curves are configured.`;
         $('calibrationStatus').textContent = 'Loaded';
         $('overviewCalibration').textContent = 'Loaded';
-        $('forceStatus').textContent = 'Available';
+        $('forceStatus').textContent = forceReady ? 'Available' : 'Unavailable';
       } catch (error) {
         $('calibrationMessage').textContent = `Could not save calibration: ${error.message}`;
       }
@@ -1297,10 +1356,18 @@
           return;
         }
         const rows = [
-          ['team', 'test_object', 'weight_grams', 'lift_volts', 'drag_volts'],
+          [
+            'team',
+            'test_object',
+            'calibration_mode',
+            'weight_grams',
+            result.mode === 'cascaded' ? 'lift_preamp_input_volts' : 'lift_adc_output_volts',
+            result.mode === 'cascaded' ? 'drag_preamp_input_volts' : 'drag_adc_output_volts'
+          ],
           ...result.points.map(point => [
             result.team || '',
             result.object || object,
+            result.mode || 'standard',
             point.weightGrams,
             point.liftVolts,
             point.dragVolts
@@ -1492,6 +1559,7 @@
       context.restore();
     }
 
+    updateCalibrationModeUI();
     updateSteadyStateToleranceUnit();
     updateMeasurementVisibility();
     window.addEventListener('load', () => {

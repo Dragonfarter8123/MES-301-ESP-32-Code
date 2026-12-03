@@ -17,6 +17,7 @@
 #include "Config.h"
 #include "Display.h"
 #include "ESP10_Inputs.h"
+#include "AmplifierCalibration.h"
 #include "WindTunnelControl.h"
 
 namespace {
@@ -37,6 +38,7 @@ struct TestSettings {
   float dragAmplifierOffset = NAN;
   String team;
   String airfoil = "NACA 4424";
+  String calibrationMode = "standard";
   String units = "N";
 };
 
@@ -50,6 +52,8 @@ struct TeamRecord {
   String name;
   std::vector<CalibrationPoint> calibration4424;
   std::vector<CalibrationPoint> calibration6412;
+  String calibrationMode4424;
+  String calibrationMode6412;
 };
 
 struct TestSample {
@@ -210,6 +214,26 @@ calibrationForObject(const TeamRecord &team, const String &object) {
   return nullptr;
 }
 
+String calibrationModeForObject(const TeamRecord &team,
+                                const String &object) {
+  const String mode = object == "NACA 4424" ? team.calibrationMode4424
+                                            : team.calibrationMode6412;
+  return mode.isEmpty() ? "standard" : mode;
+}
+
+void setCalibrationModeForObject(TeamRecord &team, const String &object,
+                                 const String &mode) {
+  if (object == "NACA 4424") {
+    team.calibrationMode4424 = mode;
+  } else if (object == "NACA 6412") {
+    team.calibrationMode6412 = mode;
+  }
+}
+
+bool validCalibrationMode(const String &mode) {
+  return mode == "standard" || mode == "cascaded";
+}
+
 bool validCalibration(const std::vector<CalibrationPoint> &points) {
   if (points.size() < 2 || points.size() > MaxCalibrationPoints ||
       points.front().weightGrams > 0.0f ||
@@ -237,6 +261,92 @@ bool validCalibration(const std::vector<CalibrationPoint> &points) {
   return true;
 }
 
+bool validAmplifierCalibration(const AmplifierCalibration::Point *points,
+                               size_t count) {
+  if (points == nullptr || count < 2 || count > 32) return false;
+  const bool outputIncreasing =
+      points[1].adcOutputVolts > points[0].adcOutputVolts;
+  for (size_t i = 0; i < count; ++i) {
+    if (!isfinite(points[i].inputVolts) ||
+        !isfinite(points[i].adcOutputVolts) ||
+        fabsf(points[i].inputVolts) > 10.0f ||
+        fabsf(points[i].adcOutputVolts) > 10.0f) {
+      return false;
+    }
+    if (i > 0 &&
+        (points[i].inputVolts <= points[i - 1].inputVolts ||
+         (outputIncreasing
+              ? points[i].adcOutputVolts <= points[i - 1].adcOutputVolts
+              : points[i].adcOutputVolts >= points[i - 1].adcOutputVolts))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const AmplifierCalibration::Point *amplifierCalibrationPoints(
+    bool lift, size_t &count) {
+  if (lift) {
+    count = AmplifierCalibration::LiftPointCount;
+    return AmplifierCalibration::LiftCurve;
+  }
+  count = AmplifierCalibration::DragPointCount;
+  return AmplifierCalibration::DragCurve;
+}
+
+bool amplifierCalibrationLoaded(bool lift) {
+  size_t count = 0;
+  const AmplifierCalibration::Point *points =
+      amplifierCalibrationPoints(lift, count);
+  return validAmplifierCalibration(points, count);
+}
+
+bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
+                                  float &inputVolts) {
+  size_t count = 0;
+  const AmplifierCalibration::Point *points =
+      amplifierCalibrationPoints(lift, count);
+  if (!isfinite(adcOutputVolts) ||
+      !validAmplifierCalibration(points, count)) {
+    return false;
+  }
+
+  const float firstOutput = points[0].adcOutputVolts;
+  const float lastOutput = points[count - 1].adcOutputVolts;
+  if (adcOutputVolts < min(firstOutput, lastOutput) ||
+      adcOutputVolts > max(firstOutput, lastOutput)) {
+    return false;
+  }
+  for (size_t i = 1; i < count; ++i) {
+    const float lowerOutput =
+        min(points[i - 1].adcOutputVolts, points[i].adcOutputVolts);
+    const float upperOutput =
+        max(points[i - 1].adcOutputVolts, points[i].adcOutputVolts);
+    if (adcOutputVolts < lowerOutput || adcOutputVolts > upperOutput) {
+      continue;
+    }
+    const float fraction =
+        (adcOutputVolts - points[i - 1].adcOutputVolts) /
+        (points[i].adcOutputVolts - points[i - 1].adcOutputVolts);
+    inputVolts =
+        points[i - 1].inputVolts +
+        fraction * (points[i].inputVolts - points[i - 1].inputVolts);
+    return isfinite(inputVolts);
+  }
+  return false;
+}
+
+bool forceCalibrationReady(const TeamRecord *team, const String &object) {
+  if (team == nullptr) return false;
+  const std::vector<CalibrationPoint> *points =
+      calibrationForObject(*team, object);
+  if (points == nullptr || !validCalibration(*points)) return false;
+  const String mode = calibrationModeForObject(*team, object);
+  if (mode == "standard") return true;
+  return mode == "cascaded" && amplifierCalibrationLoaded(true) &&
+         amplifierCalibrationLoaded(false);
+}
+
 bool writeStationData(const std::vector<TeamRecord> &records,
                       const String &selectedTeam) {
   JsonDocument document;
@@ -252,6 +362,8 @@ bool writeStationData(const std::vector<TeamRecord> &records,
     for (size_t objectIndex = 0; objectIndex < 2; ++objectIndex) {
       JsonObject calibration = calibrations.add<JsonObject>();
       calibration["object"] = objects[objectIndex];
+      calibration["mode"] =
+          calibrationModeForObject(team, objects[objectIndex]);
       JsonArray points = calibration["points"].to<JsonArray>();
       for (const CalibrationPoint &point : *objectPoints[objectIndex]) {
         JsonObject entry = points.add<JsonObject>();
@@ -324,6 +436,12 @@ void loadStationData() {
         std::vector<CalibrationPoint> *points =
             calibrationForObject(team, object);
         if (points == nullptr) continue;
+        const String mode = calibration["mode"] | "standard";
+        if (!validCalibrationMode(mode)) {
+          Serial.println("ERROR: Invalid saved calibration mode ignored.");
+          continue;
+        }
+        setCalibrationModeForObject(team, object, mode);
         for (JsonObjectConst point :
              calibration["points"].as<JsonArrayConst>()) {
           points->push_back({point["weightGrams"] | NAN,
@@ -484,22 +602,19 @@ bool fitCalibrationPolynomial(const std::vector<CalibrationPoint> &points,
   return false;
 }
 
-float calibratedForceNewtons(const TeamRecord *team, const String &object,
-                             float voltage, bool lift) {
-  if (team == nullptr || !isfinite(voltage)) return NAN;
-  const std::vector<CalibrationPoint> *points =
-      calibrationForObject(*team, object);
-  if (points == nullptr || !validCalibration(*points)) return NAN;
+float calibratedForceFromVoltage(
+    const std::vector<CalibrationPoint> &points, float voltage, bool lift) {
+  if (!isfinite(voltage) || !validCalibration(points)) return NAN;
   CalibrationPolynomial weightFromVoltage;
   CalibrationPolynomial voltageFromWeight;
-  if (!fitCalibrationPolynomial(*points, lift, true, weightFromVoltage) ||
-      !fitCalibrationPolynomial(*points, lift, false, voltageFromWeight)) {
+  if (!fitCalibrationPolynomial(points, lift, true, weightFromVoltage) ||
+      !fitCalibrationPolynomial(points, lift, false, voltageFromWeight)) {
     return NAN;
   }
   const double firstVoltage =
-      lift ? points->front().liftVolts : points->front().dragVolts;
+      lift ? points.front().liftVolts : points.front().dragVolts;
   const double lastVoltage =
-      lift ? points->back().liftVolts : points->back().dragVolts;
+      lift ? points.back().liftVolts : points.back().dragVolts;
   if (voltage < min(firstVoltage, lastVoltage) ||
       voltage > max(firstVoltage, lastVoltage)) {
     return NAN;
@@ -513,6 +628,23 @@ float calibratedForceNewtons(const TeamRecord *team, const String &object,
   return static_cast<float>((grams - zeroGrams) * 0.00980665);
 }
 
+float calibratedForceNewtons(const TeamRecord *team, const String &object,
+                             float adcOutputVolts, bool lift) {
+  if (team == nullptr || !isfinite(adcOutputVolts)) return NAN;
+  const std::vector<CalibrationPoint> *points =
+      calibrationForObject(*team, object);
+  if (points == nullptr || !validCalibration(*points)) return NAN;
+
+  float calibrationVoltage = adcOutputVolts;
+  const String mode = calibrationModeForObject(*team, object);
+  if (mode == "cascaded" &&
+      !amplifierInputVoltageFromAdc(adcOutputVolts, lift,
+                                    calibrationVoltage)) {
+    return NAN;
+  }
+  if (mode != "standard" && mode != "cascaded") return NAN;
+  return calibratedForceFromVoltage(*points, calibrationVoltage, lift);
+}
 bool lockState() {
   return stateMutex != nullptr &&
          xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE;
@@ -792,6 +924,8 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
     sendError(request, 400, "Select an existing team before starting a test");
     return;
   }
+  requested.calibrationMode =
+      calibrationModeForObject(*findTeam(requested.team), requested.airfoil);
 
   const char *controlError = nullptr;
   if (!setWindTunnelTargetSpeed(requested.setpointMph, &controlError) ||
@@ -1077,11 +1211,19 @@ void handleCalibration(AsyncWebServerRequest *request) {
   const TeamRecord *team = findTeam(currentTeam);
   const std::vector<CalibrationPoint> *points =
       team != nullptr ? calibrationForObject(*team, object) : nullptr;
+  const String mode =
+      team != nullptr ? calibrationModeForObject(*team, object) : "standard";
   JsonDocument response;
   response["team"] = currentTeam;
   response["object"] = object;
+  response["mode"] = mode;
   response["calibrationLoaded"] =
       points != nullptr && validCalibration(*points);
+  response["forceCalibrationReady"] = forceCalibrationReady(team, object);
+  response["liftAmplifierCalibrationLoaded"] =
+      amplifierCalibrationLoaded(true);
+  response["dragAmplifierCalibrationLoaded"] =
+      amplifierCalibrationLoaded(false);
   if (points != nullptr) {
     JsonArray pointArray = response["points"].to<JsonArray>();
     for (const CalibrationPoint &point : *points) {
@@ -1111,13 +1253,15 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
   const float endWeight = document["endWeightGrams"] | NAN;
   const float increment = document["incrementGrams"] | NAN;
   const String object = document["object"] | "";
+  const String mode = document["mode"] | "standard";
   JsonArrayConst entries = document["points"].as<JsonArrayConst>();
   if (!validCalibrationObject(object) ||
+      !validCalibrationMode(mode) ||
       !isfinite(startWeight) || !isfinite(endWeight) ||
       !isfinite(increment) || startWeight >= endWeight || increment <= 0.0f ||
       startWeight > 0.0f || endWeight < 0.0f || entries.isNull()) {
     sendError(request, 400,
-              "Calibration weights must be valid and bracket zero weight");
+              "Select a valid calibration mode and weights that bracket zero");
     return;
   }
   if (entries.size() < 2 || entries.size() > MaxCalibrationPoints) {
@@ -1180,6 +1324,7 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
     return;
   }
   *objectCalibration = points;
+  setCalibrationModeForObject(*updated, object, mode);
   if (!writeStationData(updatedTeams, currentTeam)) {
     unlockState();
     sendError(request, 500, "Could not save calibration data to ESP32 storage");
@@ -1187,12 +1332,15 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
   }
   teams = updatedTeams;
   const String savedTeam = currentTeam;
+  const bool forceReady = forceCalibrationReady(findTeam(savedTeam), object);
   unlockState();
 
   JsonDocument response;
   response["team"] = savedTeam;
   response["object"] = object;
+  response["mode"] = mode;
   response["calibrationLoaded"] = true;
+  response["forceCalibrationReady"] = forceReady;
   response["pointCount"] = points.size();
   sendJson(request, 200, response);
 }
@@ -1340,6 +1488,11 @@ void handleStatus(AsyncWebServerRequest *request) {
       team != nullptr ? calibrationForObject(*team, selectedObject) : nullptr;
   teamCalibrationLoaded =
       points != nullptr && validCalibration(*points);
+  const String selectedCalibrationMode =
+      team != nullptr ? calibrationModeForObject(*team, selectedObject)
+                      : "standard";
+  const bool teamForceCalibrationReady =
+      forceCalibrationReady(team, selectedObject);
   unlockState();
 
   JsonDocument response;
@@ -1351,6 +1504,8 @@ void handleStatus(AsyncWebServerRequest *request) {
   response["running"] = running;
   response["tunnelStatus"] = running ? "Running" : "No active test";
   response["calibrationLoaded"] = teamCalibrationLoaded;
+  response["forceCalibrationReady"] = teamForceCalibrationReady;
+  response["calibrationMode"] = selectedCalibrationMode;
   response["calibratedSpeedMph"] = current.setpointMph;
   response["speed"] = current.setpointMph;
   response["setpoint"] = current.setpointMph;
@@ -1411,7 +1566,7 @@ void handleExport(AsyncWebServerRequest *request) {
   unlockState();
 
   stream->pending =
-      "elapsed_ms,team,test_object,force_display_units,"
+      "elapsed_ms,team,test_object,force_display_units,calibration_mode,"
       "configured_load_cell_excitation_v,signal_chain,lift_ads_input,"
       "drag_ads_input,"
       "start_speed_mph,end_speed_mph,speed_increment_mph,"
@@ -1472,6 +1627,7 @@ void handleExport(AsyncWebServerRequest *request) {
             appendText(test.team);
             appendText(test.airfoil);
             appendText(test.units);
+            appendText(test.calibrationMode);
             appendValue(String(Config::ConfiguredLoadCellExcitationVolts, 2));
             appendText(
                 "Two load cells -> separate amplifiers -> ADS1115; common ground");
