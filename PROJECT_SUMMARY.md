@@ -61,6 +61,12 @@ The calculation is left blank if either setting is unknown. It represents the
 bridge signal change from its zero-load baseline, not an absolute voltage
 from either bridge leg.
 
+The calibration table begins with one entry and adds the next after its weight
+and both voltage values are filled. In Standard mode, an operator can select an
+entry and populate its voltages with a one-second average of distinct live
+ADS1115 readings. Cascaded mode continues to accept the load-cell input
+voltages measured before amplification.
+
 Calibration now has two selectable methods per team and test object. Standard
 mode uses one combined curve from ADS1115 amplifier-output voltage directly
 to force. Cascaded mode stores the load-cell force-to-pre-amplifier-voltage

@@ -84,8 +84,11 @@ Calibration only describes the data supplied by the operator; validate the
 sensor, loads, and units physically. Existing team-only calibration records
 are preserved under the default object, NACA 4424, and Standard mode because
 the older storage format did not record an object association.
-Generated calibration weights are editable row by row before saving; the
-weights must remain increasing and include zero.
+Calibration entry rows are added as each weight and both sensor voltages are
+filled; weights must remain increasing and include zero. In Standard mode,
+select a row and capture a one-second average of distinct live ADS1115 readings
+to fill its lift and drag voltages. Cascaded mode uses manually entered
+pre-amplifier load-cell voltages.
 The Calibration page can also download the selected team's current
 test-object calibration as a CSV file.
 Uploading a replacement SPIFFS filesystem image can erase locally stored
@@ -262,9 +265,9 @@ until bench mode is returned to 0 V and stopped.
 
 Team API: `GET /api/teams`, `POST /api/teams` with `{"name":"Team name"}`,
 and `POST /api/team/select` with `{"name":"Team name"}`. Calibration status is
-available from `GET /api/calibration`; save a calibration with a JSON body
-containing `startWeightGrams`, `endWeightGrams`, `incrementGrams`, and a
-`points` array of `{weightGrams,liftVolts,dragVolts}` values.
+available from `GET /api/calibration`; save a calibration with an `object`, a
+`mode` (`standard` or `cascaded`), and a `points` array of
+`{weightGrams,liftVolts,dragVolts}` values.
 
 Tunnel API: `POST /api/tunnel/set-speed` with
 `{"targetSpeedMph":30}`, `POST /api/tunnel/start`, `POST /api/tunnel/stop`,

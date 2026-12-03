@@ -1346,19 +1346,14 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
     return;
   }
 
-  const float startWeight = document["startWeightGrams"] | NAN;
-  const float endWeight = document["endWeightGrams"] | NAN;
-  const float increment = document["incrementGrams"] | NAN;
   const String object = document["object"] | "";
   const String mode = document["mode"] | "standard";
   JsonArrayConst entries = document["points"].as<JsonArrayConst>();
   if (!validCalibrationObject(object) ||
       !validCalibrationMode(mode) ||
-      !isfinite(startWeight) || !isfinite(endWeight) ||
-      !isfinite(increment) || startWeight >= endWeight || increment <= 0.0f ||
-      startWeight > 0.0f || endWeight < 0.0f || entries.isNull()) {
+      entries.isNull()) {
     sendError(request, 400,
-              "Select a valid calibration mode and weights that bracket zero");
+              "Select a valid calibration mode and provide calibration entries");
     return;
   }
   if (entries.size() < 2 || entries.size() > MaxCalibrationPoints) {
@@ -1379,15 +1374,9 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
     }
     points.push_back({weight, liftVolts, dragVolts});
   }
-  if (fabsf(points.front().weightGrams - startWeight) > 0.001f ||
-      fabsf(points.back().weightGrams - endWeight) > 0.001f) {
-    sendError(request, 400,
-              "Start and end weights must match the first and last table rows");
-    return;
-  }
   if (!validCalibration(points)) {
     sendError(request, 400,
-              "Voltages must be finite and strictly monotonic for each sensor");
+              "Weights must increase and bracket zero; voltages must be finite and monotonic");
     return;
   }
 
