@@ -123,8 +123,13 @@ not claim stability. Calibration is required for this force-based criterion.
 
 The dashboard's **Real-Time Measurement** page streams live ADS1115 data over
 a dedicated WebSocket while open and graphs raw lift/drag amplifier-output
-voltages over a rolling 30-second window. The **Run Test** page shows filtered
-readings collected during a test run.
+voltages over a rolling 30-second window. Its optional calibrated-force
+display uses the selected team's calibration for the selected test object and
+shows force in grams-force (gf); values are unavailable when calibration is
+missing or a reading is outside its calibrated range. The Overview card has an
+independent force-unit selector for grams-force, newtons, or pounds-force.
+These display choices do not change calibration data or test calculations.
+The **Run Test** page shows filtered readings collected during a test run.
 Test CSV downloads use one header and one row per sample. Each row repeats
 test setup values—including the selected calibration mode—and includes raw
 and filtered ADC counts, raw and filtered amplifier-output voltages,

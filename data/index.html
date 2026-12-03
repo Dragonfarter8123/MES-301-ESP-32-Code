@@ -125,6 +125,14 @@
           <div class="body rows">
             <span>Team</span><span class="value" id="overviewTeam">—</span>
             <span>Test object</span><span class="value" id="overviewObject">—</span>
+            <span>Force units</span>
+            <span class="value">
+              <select id="overviewUnits" aria-label="Overview force units" onchange="updateOverviewUnits()">
+                <option value="N">Newtons (N)</option>
+                <option value="g">Grams-force (gf)</option>
+                <option value="lbf">Pounds-force (lbf)</option>
+              </select>
+            </span>
             <span>Lift</span><span class="value" id="overviewLift">—</span>
             <span>Drag</span><span class="value" id="overviewDrag">—</span>
           </div>
@@ -282,6 +290,25 @@
       <div class="card">
         <h2>Real-Time Measurement <span class="muted" id="realtimeStatus">Waiting to connect</span></h2>
         <div class="body">
+          <div class="actions">
+            <label>
+              <input id="realtimeShowForce" type="checkbox" onchange="updateRealtimeCalibrationOption()">
+              Show calibrated force in grams-force (gf)
+            </label>
+          </div>
+          <div class="message" id="realtimeCalibrationStatus" role="status" aria-live="polite">
+            Force display is off. When enabled, it uses the selected team's calibration and test object.
+          </div>
+          <div class="measurements" id="realtimeCalibratedForces" hidden>
+            <div class="measure">
+              <h3>Lift · calibrated force</h3>
+              <div class="force" id="realtimeLiftForce">—</div>
+            </div>
+            <div class="measure">
+              <h3>Drag · calibrated force</h3>
+              <div class="force" id="realtimeDragForce">—</div>
+            </div>
+          </div>
           <div class="measurements">
             <div class="measure">
               <h3>Lift · ADS1115 A3</h3>
@@ -442,8 +469,10 @@
     let dashboardFullyLoaded = document.readyState === 'complete';
     let realtimeSamples = [];
     let lastRealtimeSequence = null;
+    let latestRealtimeData = null;
     let realtimeAverageCapture = null;
     let realtimeAverageTimer = null;
+    let latestTestMeasurement = null;
     let calibrationAverageCapture = null;
     let calibrationCaptureSocket = null;
     let calibrationCaptureTimeout = null;
@@ -591,6 +620,7 @@
     function clearMeasurements() {
       samples = [];
       lastSequence = null;
+      latestTestMeasurement = null;
       $('liftValue').textContent = '—';
       $('dragValue').textContent = '—';
       $('liftUnit').textContent = 'Force unavailable';
@@ -752,8 +782,14 @@
 
     function handleRealtimeInput(data) {
       if (!realtimeActive) return;
+      if (data.error) {
+        $('realtimeStatus').textContent = data.error;
+        return;
+      }
       if (!data.adsAvailable || !data.liftValid || !data.dragValid) {
         cancelRealtimeAverageCapture('Capture cancelled because ADS1115 readings are unavailable.');
+        latestRealtimeData = null;
+        renderRealtimeCalibratedForce();
         $('realtimeStatus').textContent = data.adsAvailable
           ? 'Waiting for valid ADS1115 readings'
           : 'ADS1115 disconnected';
@@ -770,10 +806,14 @@
       const dragCounts = Number(data.dragRaw);
       if (![liftVolts, dragVolts, liftCounts, dragCounts].every(Number.isFinite)) {
         cancelRealtimeAverageCapture('Capture cancelled because a sensor reading was invalid.');
+        latestRealtimeData = null;
+        renderRealtimeCalibratedForce();
         $('realtimeDataStatus').textContent = 'The live sensor readings are invalid.';
         return;
       }
 
+      latestRealtimeData = data;
+      renderRealtimeCalibratedForce();
       $('realtimeStatus').textContent = 'ADS1115 connected · live WebSocket';
       $('realtimeLiftCounts').textContent = liftCounts.toFixed(1);
       $('realtimeDragCounts').textContent = dragCounts.toFixed(1);
@@ -901,6 +941,7 @@
       socket.addEventListener('open', () => {
         if (realtimeSocket !== socket) return;
         $('realtimeStatus').textContent = 'WebSocket connected · waiting for ADS1115';
+        sendRealtimeCalibrationPreference();
       });
       socket.addEventListener('message', event => {
         if (realtimeSocket !== socket) return;
@@ -942,13 +983,73 @@
       if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
     }
 
-    function displayForce(value) {
+    function displayForce(value, unit = $('units').value) {
       if (value === null || !Number.isFinite(Number(value))) return '—';
-      const unit = $('units').value;
       const force = Number(value);
       if (unit === 'lbf') return `${(force * 0.224809).toFixed(3)} lbf`;
       if (unit === 'g') return `${(force * 101.9716).toFixed(1)} gf`;
       return `${force.toFixed(3)} N`;
+    }
+
+    function updateOverviewUnits() {
+      if (!latestTestMeasurement) return;
+      const unit = $('overviewUnits').value;
+      $('overviewLift').textContent =
+        displayForce(latestTestMeasurement.lift, unit);
+      $('overviewDrag').textContent =
+        displayForce(latestTestMeasurement.drag, unit);
+    }
+
+    function renderRealtimeCalibratedForce() {
+      const enabled = $('realtimeShowForce').checked;
+      $('realtimeCalibratedForces').hidden = !enabled;
+      if (!enabled) {
+        $('realtimeCalibrationStatus').textContent = 'Calibrated force display is off.';
+        return;
+      }
+
+      const data = latestRealtimeData;
+      if (!data) {
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
+        $('realtimeCalibrationStatus').textContent =
+          'Waiting for live readings and the selected calibration…';
+        return;
+      }
+      if (!data.forceCalibrationReady) {
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
+        $('realtimeCalibrationStatus').textContent =
+          `No valid force calibration for ${data.calibrationTeam || 'the selected team'} · ${data.calibrationObject || 'selected object'}.`;
+        return;
+      }
+
+      const lift = Number(data.liftForceNewtons);
+      const drag = Number(data.dragForceNewtons);
+      $('realtimeLiftForce').textContent = Number.isFinite(lift)
+        ? `${(lift * 101.9716).toFixed(1)} gf`
+        : '—';
+      $('realtimeDragForce').textContent = Number.isFinite(drag)
+        ? `${(drag * 101.9716).toFixed(1)} gf`
+        : '—';
+      $('realtimeCalibrationStatus').textContent =
+        Number.isFinite(lift) && Number.isFinite(drag)
+          ? `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration.`
+          : 'One or more readings are outside the saved calibration range.';
+    }
+
+    function sendRealtimeCalibrationPreference() {
+      if (!realtimeSocket || realtimeSocket.readyState !== WebSocket.OPEN) return;
+      realtimeSocket.send(JSON.stringify({
+        object: $('object').value,
+        showCalibratedForce: $('realtimeShowForce').checked
+      }));
+    }
+
+    function updateRealtimeCalibrationOption() {
+      latestRealtimeData = null;
+      renderRealtimeCalibratedForce();
+      sendRealtimeCalibrationPreference();
     }
 
     function handleMeasurement(data, redraw = true) {
@@ -970,6 +1071,7 @@
       $('dragValue').textContent = displayForce(data.drag);
       $('liftSteady').textContent = displayForce(data.steadyStateLift);
       $('dragSteady').textContent = displayForce(data.steadyStateDrag);
+      latestTestMeasurement = { lift: data.lift, drag: data.drag };
       $('steadyStateTestStatus').textContent = data.settling
         ? `Waiting for the tunnel to settle at ${Number(data.setpoint).toFixed(1)} mph (${Number(data.settleRemainingSeconds).toFixed(1)} s remaining).`
         : data.steadyState
@@ -977,8 +1079,7 @@
           : 'Steady state not yet achieved for the current speed.';
       $('liftUnit').textContent = data.lift === null ? 'Force unavailable · ADC counts shown' : 'Calibrated force';
       $('dragUnit').textContent = data.drag === null ? 'Force unavailable · ADC counts shown' : 'Calibrated force';
-      $('overviewLift').textContent = displayForce(data.lift);
-      $('overviewDrag').textContent = displayForce(data.drag);
+      updateOverviewUnits();
       lastSequence = data.sampleSequence;
       samples.push({ lift: Number(data.liftVolts) * 1000, drag: Number(data.dragVolts) * 1000 });
       if (samples.length > 120) samples.shift();
@@ -1115,6 +1216,7 @@
       cancelCalibrationAverageCapture('Capture cancelled because the test object changed.');
       $('object').value = object;
       $('calibrationObject').value = object;
+      sendRealtimeCalibrationPreference();
       refreshCalibration();
       refreshStatus();
     }

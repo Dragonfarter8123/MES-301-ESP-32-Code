@@ -115,6 +115,8 @@ uint32_t testStartSequence = 0;
 uint32_t lastWifiAttemptAt = 0;
 uint32_t lastRealtimeInputSentAt = 0;
 uint32_t lastDisplayRefreshAt = 0;
+String realtimeCalibrationObject = "NACA 4424";
+bool realtimeForceEnabled = false;
 bool wifiAddressPrinted = false;
 bool spiffsMounted = false;
 String pendingMeasurementBatch;
@@ -749,6 +751,40 @@ bool lockState() {
 
 void unlockState() { xSemaphoreGive(stateMutex); }
 
+void handleRealtimeInputSocketEvent(AsyncWebSocket *,
+                                    AsyncWebSocketClient *client,
+                                    AwsEventType type, void *arg,
+                                    uint8_t *data, size_t length) {
+  if (type != WS_EVT_DATA || client == nullptr || arg == nullptr) return;
+
+  const auto *frame = static_cast<AwsFrameInfo *>(arg);
+  if (frame->message_opcode != WS_TEXT || !frame->final ||
+      frame->index != 0 || frame->len != length || length > 128) {
+    client->text("{\"error\":\"Invalid real-time calibration setting\"}");
+    return;
+  }
+
+  JsonDocument document;
+  if (deserializeJson(document, data, length)) {
+    client->text("{\"error\":\"Invalid real-time calibration setting\"}");
+    return;
+  }
+  const char *object = document["object"] | "";
+  const bool showCalibratedForce =
+      document["showCalibratedForce"] | false;
+  if (!validCalibrationObject(String(object))) {
+    client->text("{\"error\":\"Select a supported test object\"}");
+    return;
+  }
+  if (!lockState()) {
+    client->text("{\"error\":\"Calibration state is unavailable\"}");
+    return;
+  }
+  realtimeCalibrationObject = object;
+  realtimeForceEnabled = showCalibratedForce;
+  unlockState();
+}
+
 void sendJson(AsyncWebServerRequest *request, int status,
               JsonDocument &document) {
   String body;
@@ -1252,6 +1288,42 @@ void broadcastRealtimeInputs() {
   response["dragValid"] = readings.drag.valid;
   response["dragRaw"] = readings.drag.raw;
   response["dragVolts"] = readings.drag.volts;
+  String calibrationTeam;
+  String calibrationObject;
+  bool forceCalibrationReadyForRealtime = false;
+  bool calculateCalibratedForce = false;
+  float liftForceNewtons = NAN;
+  float dragForceNewtons = NAN;
+  if (lockState()) {
+    calibrationTeam = currentTeam;
+    calibrationObject = realtimeCalibrationObject;
+    const TeamRecord *team = findTeam(currentTeam);
+    forceCalibrationReadyForRealtime =
+        forceCalibrationReady(team, calibrationObject);
+    calculateCalibratedForce = realtimeForceEnabled;
+    if (calculateCalibratedForce) {
+      liftForceNewtons = calibratedForceNewtons(
+          team, calibrationObject, readings.lift.volts, true);
+      dragForceNewtons = calibratedForceNewtons(
+          team, calibrationObject, readings.drag.volts, false);
+    }
+    unlockState();
+  }
+  response["calibrationTeam"] = calibrationTeam;
+  response["calibrationObject"] = calibrationObject;
+  response["forceCalibrationReady"] = forceCalibrationReadyForRealtime;
+  if (calculateCalibratedForce) {
+    if (isfinite(liftForceNewtons)) {
+      response["liftForceNewtons"] = liftForceNewtons;
+    } else {
+      response["liftForceNewtons"] = nullptr;
+    }
+    if (isfinite(dragForceNewtons)) {
+      response["dragForceNewtons"] = dragForceNewtons;
+    } else {
+      response["dragForceNewtons"] = nullptr;
+    }
+  }
 
   String message;
   serializeJson(response, message);
@@ -1798,6 +1870,7 @@ void configureRoutes() {
   server.addHandler(&measurementSocket);
   realtimeInputSocket.enable(true);
   realtimeInputSocket.cleanupClients();
+  realtimeInputSocket.onEvent(handleRealtimeInputSocketEvent);
   server.addHandler(&realtimeInputSocket);
   server.on("/api/start", HTTP_POST, [](AsyncWebServerRequest *) {}, nullptr,
             handleStart);
