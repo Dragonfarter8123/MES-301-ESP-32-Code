@@ -11,6 +11,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <memory>
+#include <new>
 #include <vector>
 
 #include "Calculations.h"
@@ -27,6 +28,7 @@ struct TestSettings {
   float endSpeedMph = Config::DefaultTestEndSpeedMph;
   float speedIncrementMph = Config::DefaultTestSpeedIncrementMph;
   float setpointMph = Config::DefaultTestStartSpeedMph;
+  uint32_t stepIndex = 1;
   uint32_t stabilizationSeconds = Config::DefaultTestMaxSpeedSeconds;
   uint32_t tunnelSettleSeconds = Config::DefaultTunnelSettleSeconds;
   float steadyStateErrorNewtons = 0.05f;
@@ -80,7 +82,8 @@ struct TestSample {
 };
 
 struct CsvStreamState {
-  std::vector<TestSample> samples;
+  std::shared_ptr<const TestSample> samples;
+  size_t sampleCount = 0;
   TestSettings settings;
   String pending;
   size_t nextSample = 0;
@@ -124,7 +127,9 @@ std::vector<AmplifierCalibration::Point> liftAmplifierCalibration;
 std::vector<AmplifierCalibration::Point> dragAmplifierCalibration;
 float amplifierInputOffsetVolts = 0.0f;
 String currentTeam;
-std::vector<TestSample> testSamples;
+std::shared_ptr<TestSample> testSamples;
+size_t testSampleCapacity = 0;
+size_t testSampleCount = 0;
 bool testSamplesTruncated = false;
 bool testRunning = false;
 uint32_t testStartedAt = 0;
@@ -149,6 +154,18 @@ String testControlError;
 bool steadyStateAchieved = false;
 bool measurementStreamStale = false;
 bool testCompleted = false;
+constexpr uint32_t MaxSpeedIncrements = 40;
+constexpr uint32_t DacRetryIntervalMs = 500;
+enum class IncrementOutcome { Steady, TimedOut, Skipped };
+struct IncrementResult {
+  float speed;
+  float lift;
+  float drag;
+  IncrementOutcome outcome;
+};
+IncrementResult incrementResults[MaxSpeedIncrements + 1];
+uint32_t incrementResultCount = 0;
+uint32_t lastAdvanceAttemptAt = 0;
 constexpr uint8_t MaxMeasurementBatchSize = 10;
 constexpr uint32_t MeasurementBatchIntervalMs = 250;
 constexpr uint32_t MeasurementHeartbeatIntervalMs = 500;
@@ -206,8 +223,7 @@ void resetSteadyStateTracking(bool clearLastAchieved = false,
     dragSteadyState.lastSteadyValue = NAN;
     dragSteadyState.hasLastSteadyValue = false;
   }
-  steadyStateAchieved =
-      !settings.showLift && !settings.showDrag;
+  steadyStateAchieved = false;
 }
 
 float updateOneSecondAverage(ChannelSteadyState &channel, float value,
@@ -231,12 +247,8 @@ float updateOneSecondAverage(ChannelSteadyState &channel, float value,
   return channel.oneSecondAverage;
 }
 
-bool updateSteadyStateChannel(ChannelSteadyState &channel, float value,
+void updateSteadyStateChannel(ChannelSteadyState &channel, float value,
                               const TestSettings &current, uint32_t now) {
-  if (!isfinite(value)) {
-    resetSteadyStateWindow(channel);
-    return false;
-  }
   const size_t windowSamples = min(
       MaxMovingAverageSamples,
       max(static_cast<size_t>(1),
@@ -257,19 +269,10 @@ bool updateSteadyStateChannel(ChannelSteadyState &channel, float value,
     channel.stableTimerRunning = false;
     channel.stableStartedAt = 0;
     channel.stable = false;
-    return false;
+    return;
   }
   const double movingAverage = channel.stabilitySum / channel.stabilityCount;
-  const uint32_t subWindowMs =
-      current.movingAverageWindowMs <=
-              Config::DefaultSteadyStateSubWindowMs
-          ? max(1U, current.movingAverageWindowMs / 5U)
-          : Config::DefaultSteadyStateSubWindowMs;
-  const size_t subWindowSamples = min(
-      windowSamples,
-      max(static_cast<size_t>(1),
-          (static_cast<size_t>(subWindowMs) * current.sampleRateHz + 999) /
-              1000));
+  const size_t subWindowSamples = current.sampleRateHz;
   double subWindowSum = 0.0;
   for (size_t i = 0; i < subWindowSamples; ++i) {
     const size_t sampleIndex = (channel.stabilityNext + i) % windowSamples;
@@ -297,23 +300,21 @@ bool updateSteadyStateChannel(ChannelSteadyState &channel, float value,
     channel.stableTimerRunning = false;
     channel.stableStartedAt = 0;
     channel.stable = false;
-    return false;
+    return;
   }
   if (!channel.stableTimerRunning) {
     channel.stableTimerRunning = true;
     channel.stableStartedAt = now;
   }
-  if (!channel.stable &&
-      now - channel.stableStartedAt >= current.steadyStateHoldSeconds * 1000U) {
-    channel.stable = true;
-    channel.lastSteadyValue = static_cast<float>(movingAverage);
-    channel.hasLastSteadyValue = true;
-  }
-  return channel.stable;
+  // The first qualifying window already contains stable measurements.
+  channel.stable = now - channel.stableStartedAt +
+                       current.movingAverageWindowMs >=
+                   current.steadyStateHoldSeconds * 1000U;
 }
 
 void updateOverallSteadyState(const TestSettings &current) {
   steadyStateAchieved =
+      (current.showLift || current.showDrag) &&
       (!current.showLift || liftSteadyState.stable) &&
       (!current.showDrag || dragSteadyState.stable);
 }
@@ -338,12 +339,11 @@ uint32_t totalTestSteps(const TestSettings &current) {
          1U;
 }
 
-uint32_t currentTestStep(const TestSettings &current) {
-  if (current.speedIncrementMph <= 0.0f) return 0;
-  return static_cast<uint32_t>(
-             roundf(fabsf(current.setpointMph - current.startSpeedMph) /
-                    current.speedIncrementMph)) +
-         1U;
+float testStepSpeed(const TestSettings &current, uint32_t stepIndex) {
+  if (stepIndex == totalTestSteps(current)) return current.endSpeedMph;
+  const float increment = copysignf(current.speedIncrementMph,
+                                    current.endSpeedMph - current.startSpeedMph);
+  return current.startSpeedMph + (stepIndex - 1) * increment;
 }
 
 void addTestProgress(JsonDocument &response, const TestSettings &current,
@@ -353,30 +353,55 @@ void addTestProgress(JsonDocument &response, const TestSettings &current,
   response["startSpeed"] = current.startSpeedMph;
   response["endSpeed"] = current.endSpeedMph;
   response["speedIncrement"] = current.speedIncrementMph;
-  response["testStepIndex"] = currentTestStep(current);
+  response["testStepIndex"] = current.stepIndex;
   response["totalTestSteps"] = totalTestSteps(current);
   response["testHasData"] = hasData || running;
   response["testCompleted"] = completed;
 }
 
-enum class AdvanceResult { Advanced, Finished, Failed };
-
-AdvanceResult advanceTestSpeed(const char **error) {
-  const float direction =
-      settings.endSpeedMph >= settings.startSpeedMph ? 1.0f : -1.0f;
-  const float nextSpeed =
-      settings.setpointMph + direction * settings.speedIncrementMph;
-  const bool withinSweep =
-      direction > 0.0f ? nextSpeed <= settings.endSpeedMph + 0.001f
-                       : nextSpeed >= settings.endSpeedMph - 0.001f;
-  if (!withinSweep) return AdvanceResult::Finished;
-  if (!updateWindTunnelTargetSpeedDuringTest(nextSpeed, error)) {
-    return AdvanceResult::Failed;
+void recordIncrementResult(IncrementOutcome outcome) {
+  if (incrementResultCount == settings.stepIndex) return;
+  const bool steady = outcome == IncrementOutcome::Steady;
+  IncrementResult result = {settings.setpointMph, NAN, NAN, outcome};
+  if (steady && settings.showLift) {
+    result.lift = liftSteadyState.stabilitySum / liftSteadyState.stabilityCount;
+    liftSteadyState.lastSteadyValue = result.lift;
+    liftSteadyState.hasLastSteadyValue = true;
   }
+  if (steady && settings.showDrag) {
+    result.drag = dragSteadyState.stabilitySum / dragSteadyState.stabilityCount;
+    dragSteadyState.lastSteadyValue = result.drag;
+    dragSteadyState.hasLastSteadyValue = true;
+  }
+  incrementResults[incrementResultCount++] = result;
+  lastAdvanceAttemptAt = millis() - DacRetryIntervalMs;
+}
+
+void advanceTestSpeed() {
+  if (millis() - lastAdvanceAttemptAt < DacRetryIntervalMs) return;
+  lastAdvanceAttemptAt = millis();
+  const char *error = nullptr;
+  testControlError = "";
+  if (settings.stepIndex == totalTestSteps(settings)) {
+    testRunning = false;
+    testCompleted = true;
+    if (!stopWindTunnelControl(&error)) {
+      testControlError = error != nullptr ? error : "Tunnel safe-stop failed.";
+    }
+    return;
+  }
+
+  const float nextSpeed = testStepSpeed(settings, settings.stepIndex + 1);
+  if (!updateWindTunnelTargetSpeedDuringTest(nextSpeed, &error)) {
+    testControlError =
+        error != nullptr ? error : "DAC speed command failed; retrying.";
+    return;
+  }
+  ++settings.stepIndex;
   settings.setpointMph = nextSpeed;
   speedStepStartedAt = millis();
+  lastLoggedSequence = getMeasurementValues().sequence;
   resetSteadyStateTracking();
-  return AdvanceResult::Advanced;
 }
 
 TeamRecord *findTeam(const String &name) {
@@ -1073,13 +1098,13 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
   if (team[0] == '\0' || strlen(team) > MaxTeamNameLength ||
       !isfinite(startSpeed) || !isfinite(endSpeed) ||
       !isfinite(speedIncrement) || startSpeed < 0.0f || endSpeed < 0.0f ||
-      speedIncrement <= 0.0f || !isfinite(mphToVoltage(startSpeed)) ||
-      !isfinite(mphToVoltage(endSpeed))) {
+      speedIncrement <= 0.0f) {
     return false;
   }
   const float span = fabsf(endSpeed - startSpeed);
   const float stepCount = span / speedIncrement;
-  if (stepCount > 40.0f ||
+  if (stepCount > MaxSpeedIncrements ||
+      (span > 0.0f && stepCount < 0.5f) ||
       fabsf(stepCount - roundf(stepCount)) > 0.001f) {
     return false;
   }
@@ -1095,23 +1120,22 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
       stabilizationInput > Config::MaxTestDurationSeconds ||
       floorf(stabilizationInput) != stabilizationInput ||
       !isfinite(tunnelSettleInput) || tunnelSettleInput < 0.0f ||
-      (stabilizationInput > 0.0f &&
-       tunnelSettleInput > stabilizationInput) ||
+      tunnelSettleInput > Config::MaxTestDurationSeconds ||
       floorf(tunnelSettleInput) != tunnelSettleInput ||
       (stabilizationInput > 0.0f &&
-       (roundf(stepCount) + 1.0f) * stabilizationInput >
+       (roundf(stepCount) + 1.0f) *
+               (stabilizationInput + tunnelSettleInput) >
            Config::MaxTestDurationSeconds)) {
     return false;
   }
   if (!isfinite(steadyErrorInput) || steadyErrorInput <= 0.0f ||
       steadyErrorInput > 100.0f ||
       !isfinite(movingAverageWindowInput) ||
-      movingAverageWindowInput < 100.0f ||
+      movingAverageWindowInput < 2000.0f ||
       movingAverageWindowInput > 10000.0f ||
       floorf(movingAverageWindowInput) != movingAverageWindowInput ||
       !isfinite(steadyStateHoldInput) || steadyStateHoldInput < 1.0f ||
-      (stabilizationInput > 0.0f &&
-       steadyStateHoldInput + tunnelSettleInput > stabilizationInput) ||
+      steadyStateHoldInput > Config::MaxTestDurationSeconds ||
       floorf(steadyStateHoldInput) != steadyStateHoldInput) {
     return false;
   }
@@ -1152,6 +1176,17 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   if (!validStartSettings(document, requested)) {
     sendError(request, 400, "Invalid test settings");
     return;
+  }
+  for (uint32_t step = 1; step <= totalTestSteps(requested); ++step) {
+    const float speed = testStepSpeed(requested, step);
+    if (!isfinite(mphToVoltage(speed))) {
+      const String message =
+          "The requested " + String(speed, 3) +
+          " mph is outside the DAC's 0-10 V output range. "
+          "Adjust the sweep speeds before starting.";
+      sendError(request, 400, message.c_str());
+      return;
+    }
   }
   if (!isAdsConnected()) {
     sendError(request, 503, "ADS1115 is not available");
@@ -1202,8 +1237,29 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   }
 
   settings = requested;
-  testSamples.clear();
+  // Allocate once rather than growing a vector mid-test. Keep heap available
+  // for Wi-Fi and WebSocket traffic, and do not overwrite an active CSV export.
+  if (!testSamples.unique()) {
+    testSamples.reset();
+    constexpr uint32_t HeapReserveBytes = 48U * 1024U;
+    const uint32_t freeHeap = ESP.getFreeHeap();
+    const size_t availableBytes = min(
+        ESP.getMaxAllocHeap(),
+        freeHeap > HeapReserveBytes ? freeHeap - HeapReserveBytes : 0U);
+    testSampleCapacity = min(static_cast<size_t>(Config::MaxCsvSamples),
+                             availableBytes / sizeof(TestSample));
+    if (testSampleCapacity > 0) {
+      auto *buffer = new (std::nothrow) TestSample[testSampleCapacity];
+      if (buffer != nullptr) {
+        testSamples.reset(buffer, std::default_delete<TestSample[]>());
+      } else {
+        testSampleCapacity = 0;
+      }
+    }
+  }
+  testSampleCount = 0;
   testSamplesTruncated = false;
+  incrementResultCount = 0;
   resetSteadyStateTracking(true);
   testControlError = "";
   lastMeasurementHeartbeatAt = 0;
@@ -1217,7 +1273,7 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   unlockState();
 
   JsonDocument response;
-  addTestProgress(response, settings, true, true, false);
+  addTestProgress(response, requested, true, true, false);
   response["stabilizationSeconds"] = requested.stabilizationSeconds;
   response["tunnelSettleSeconds"] = requested.tunnelSettleSeconds;
   response["setpoint"] = requested.setpointMph;
@@ -1275,10 +1331,10 @@ void handleStop(AsyncWebServerRequest *request) {
   testCompleted = false;
   testControlError = "";
   const TestSettings current = settings;
-  const bool hasData = !testSamples.empty();
-  unlockState();
+  const bool hasData = testSampleCount > 0;
   const char *error = nullptr;
   const bool stopped = stopWindTunnelControl(&error);
+  unlockState();
 
   JsonDocument response;
   addTestProgress(response, current, false, hasData, false);
@@ -1294,51 +1350,22 @@ void handleSkipIncrement(AsyncWebServerRequest *request) {
     sendError(request, 503, "Test state is unavailable");
     return;
   }
-  if (!testRunning) {
+  const auto *step = request->getParam("step");
+  if (!testRunning ||
+      (step != nullptr && step->value() != String(settings.stepIndex))) {
     unlockState();
-    sendError(request, 409, "There is no active test increment to skip");
+    sendError(request, 409, "The selected increment is no longer active");
     return;
   }
 
-  const char *advanceError = nullptr;
-  const AdvanceResult advance = advanceTestSpeed(&advanceError);
-  if (advance == AdvanceResult::Finished) {
-    testRunning = false;
-    testCompleted = true;
-    testControlError = "";
-  } else if (advance == AdvanceResult::Failed) {
-    testControlError =
-        advanceError != nullptr ? advanceError
-                                : "DAC speed command failed; retrying.";
-  } else {
-    testControlError = "";
-  }
-  const TestSettings current = settings;
-  const bool running = testRunning;
-  const bool completed = testCompleted;
-  const bool hasData = !testSamples.empty();
-  const String controlError = testControlError;
-  unlockState();
-
-  if (advance == AdvanceResult::Finished) {
-    const char *stopError = nullptr;
-    if (!stopWindTunnelControl(&stopError)) {
-      sendError(request, 503,
-                stopError != nullptr ? stopError : "Tunnel safe-stop failed.");
-      return;
-    }
-  }
-  if (advance == AdvanceResult::Failed) {
-    sendError(request, 503,
-              advanceError != nullptr
-                  ? advanceError
-                  : "Could not command the next windspeed increment.");
-    return;
-  }
+  recordIncrementResult(IncrementOutcome::Skipped);
+  advanceTestSpeed();
 
   JsonDocument response;
-  addTestProgress(response, current, running, hasData, completed);
-  response["controlError"] = controlError;
+  addTestProgress(response, settings, testRunning, testSampleCount > 0,
+                  testCompleted);
+  response["controlError"] = testControlError;
+  unlockState();
   sendJson(request, 200, response);
 }
 
@@ -1385,10 +1412,14 @@ void handleTunnelStop(AsyncWebServerRequest *request) {
     sendError(request, 503, "Test state is unavailable");
     return;
   }
-  testRunning = false;
-  unlockState();
+  if (testRunning) {
+    unlockState();
+    sendError(request, 409, "Use End Test to stop an active speed sweep.");
+    return;
+  }
   const char *error = nullptr;
   const bool stopped = stopWindTunnelControl(&error);
+  unlockState();
 
   JsonDocument response;
   addTunnelStatus(response);
@@ -2400,6 +2431,7 @@ void handleStatus(AsyncWebServerRequest *request) {
   String selectedTeam;
   String selectedObject;
   bool teamCalibrationLoaded = false;
+  JsonDocument response;
   if (!lockState()) {
     sendError(request, 503, "Test state is unavailable");
     return;
@@ -2408,7 +2440,7 @@ void handleStatus(AsyncWebServerRequest *request) {
   current = settings;
   stable = steadyStateAchieved;
   completed = testCompleted;
-  hasData = !testSamples.empty();
+  hasData = testSampleCount > 0;
   controlError = testControlError;
   selectedTeam = currentTeam;
   selectedObject = running ? current.airfoil : requestedObject;
@@ -2422,9 +2454,20 @@ void handleStatus(AsyncWebServerRequest *request) {
                       : "standard";
   const bool teamForceCalibrationReady =
       forceCalibrationReady(team, selectedObject);
+  JsonArray results = response["incrementResults"].to<JsonArray>();
+  for (uint32_t i = 0; i < incrementResultCount; ++i) {
+    const IncrementResult &result = incrementResults[i];
+    JsonObject row = results.add<JsonObject>();
+    row["speed"] = result.speed;
+    if (isfinite(result.lift)) row["lift"] = result.lift;
+    if (isfinite(result.drag)) row["drag"] = result.drag;
+    switch (result.outcome) {
+      case IncrementOutcome::Steady: row["outcome"] = "Steady"; break;
+      case IncrementOutcome::TimedOut: row["outcome"] = "Timed out"; break;
+      case IncrementOutcome::Skipped: row["outcome"] = "Skipped"; break;
+    }
+  }
   unlockState();
-
-  JsonDocument response;
   response["wifiConnected"] = WiFi.status() == WL_CONNECTED;
   response["adsAvailable"] = isAdsConnected();
   response["adsError"] = getAdsError();
@@ -2481,6 +2524,7 @@ void handleExport(AsyncWebServerRequest *request) {
     return;
   }
   stream->samples = testSamples;
+  stream->sampleCount = testSampleCount;
   stream->settings = settings;
   stream->sampleLimitReached = testSamplesTruncated;
   stream->testRunning = testRunning;
@@ -2507,10 +2551,10 @@ void handleExport(AsyncWebServerRequest *request) {
         size_t written = 0;
         while (written < maxLength) {
           if (stream->pending.isEmpty()) {
-            if (stream->nextSample >= stream->samples.size()) {
+            if (stream->nextSample >= stream->sampleCount) {
               break;
             }
-            const TestSample &sample = stream->samples[stream->nextSample++];
+            const TestSample &sample = stream->samples.get()[stream->nextSample++];
             const TestSettings &test = stream->settings;
             stream->pending = String(sample.elapsedMs);
             auto appendValue = [&stream](const String &value) {
@@ -2714,14 +2758,12 @@ void updateWebServer() {
     }
   }
 
-  const MeasurementValues values = getMeasurementValues();
   broadcastRealtimeInputs();
-  bool stopTunnel = false;
-  const char *stopError = nullptr;
   if (!lockState()) {
     return;
   }
 
+  const MeasurementValues values = getMeasurementValues();
   const bool activeChannels = settings.showLift || settings.showDrag;
   const uint32_t maxSampleAgeMs =
       max(1000U, (3000U + settings.sampleRateHz - 1U) /
@@ -2738,34 +2780,24 @@ void updateWebServer() {
     measurementStreamStale = false;
   }
 
-  const uint32_t speedElapsedMs = millis() - speedStepStartedAt;
-  const bool tunnelSettleComplete =
-      speedElapsedMs >= settings.tunnelSettleSeconds * 1000U;
+  const uint32_t now = millis();
+  const uint32_t speedElapsedMs = now - speedStepStartedAt;
+  const uint32_t settleMs = settings.tunnelSettleSeconds * 1000U;
+  const bool settling = speedElapsedMs < settleMs;
   const bool steadyStateTimeoutReached =
-      settings.stabilizationSeconds > 0 &&
-      speedElapsedMs >= settings.stabilizationSeconds * 1000U;
-  if (testRunning && tunnelSettleComplete &&
-      (steadyStateAchieved || steadyStateTimeoutReached)) {
-    const AdvanceResult advance = advanceTestSpeed(&stopError);
-    if (advance == AdvanceResult::Finished) {
-      testRunning = false;
-      testCompleted = true;
-      stopTunnel = true;
-      testControlError = "";
-    } else if (advance == AdvanceResult::Failed) {
-      testControlError =
-          stopError != nullptr ? stopError : "DAC speed command failed; retrying.";
-    } else {
-      testControlError = "";
-    }
+      !settling && settings.stabilizationSeconds > 0 &&
+      speedElapsedMs - settleMs >= settings.stabilizationSeconds * 1000U;
+  if (testRunning && incrementResultCount < settings.stepIndex &&
+      steadyStateTimeoutReached) {
+    recordIncrementResult(IncrementOutcome::TimedOut);
   }
 
   const uint32_t sampleInterval = 1000U / settings.sampleRateHz;
   if (testRunning && values.hasSample &&
       values.sequence != lastLoggedSequence &&
-      millis() - lastSampleAt >= sampleInterval) {
+      now - lastSampleAt >= sampleInterval) {
     lastLoggedSequence = values.sequence;
-    lastSampleAt = millis();
+    lastSampleAt = now;
     const TeamRecord *team = findTeam(settings.team);
     const bool liftEnabled = settings.showLift;
     const bool dragEnabled = settings.showDrag;
@@ -2803,35 +2835,30 @@ void updateWebServer() {
     const bool dragAmplifierInputAvailable = dragEnabled &&
         amplifierInputVoltageFromAdc(values.dragVolts, false,
                                      dragAmplifierInputVolts);
-    const uint32_t sampleTime = millis();
-    const bool settling =
-        sampleTime - speedStepStartedAt < settings.tunnelSettleSeconds * 1000U;
     if (liftEnabled) {
       if (!liftCalibrated) {
         resetSteadyStateWindow(liftSteadyState);
         resetChannelDisplayAverage(liftSteadyState);
-      } else if (settling) {
-        resetSteadyStateWindow(liftSteadyState);
-      } else {
+      } else if (!settling && incrementResultCount < settings.stepIndex) {
         updateSteadyStateChannel(liftSteadyState, liftInstant, settings,
-                                 sampleTime);
+                                 now);
       }
     }
     if (dragEnabled) {
       if (!dragCalibrated) {
         resetSteadyStateWindow(dragSteadyState);
         resetChannelDisplayAverage(dragSteadyState);
-      } else if (settling) {
-        resetSteadyStateWindow(dragSteadyState);
-      } else {
+      } else if (!settling && incrementResultCount < settings.stepIndex) {
         updateSteadyStateChannel(dragSteadyState, dragInstant, settings,
-                                 sampleTime);
+                                 now);
       }
     }
     updateOverallSteadyState(settings);
-    const bool steadyState = steadyStateAchieved;
-    if (testSamples.size() < Config::MaxCsvSamples) {
-      testSamples.push_back(
+    if (steadyStateAchieved && incrementResultCount < settings.stepIndex) {
+      recordIncrementResult(IncrementOutcome::Steady);
+    }
+    if (testSampleCount < testSampleCapacity) {
+      testSamples.get()[testSampleCount++] =
           {lastSampleAt - testStartedAt,
            settings.setpointMph,
            liftEnabled ? static_cast<float>(values.liftAdcRaw) : NAN,
@@ -2847,7 +2874,7 @@ void updateWebServer() {
            liftEnabled,
            dragEnabled,
            liftCalibrated,
-           dragCalibrated});
+           dragCalibrated};
     } else {
       testSamplesTruncated = true;
     }
@@ -2860,14 +2887,10 @@ void updateWebServer() {
       measurement["adsError"] = getAdsError();
       measurement["sampleAgeMs"] = 0;
       measurement["speed"] = settings.setpointMph;
-      measurement["steadyState"] = steadyState;
+      measurement["steadyState"] = steadyStateAchieved;
       measurement["settling"] = settling;
       measurement["settleRemainingSeconds"] =
-          settling
-              ? (settings.tunnelSettleSeconds * 1000U -
-                 (sampleTime - speedStepStartedAt)) /
-                    1000.0f
-              : 0.0f;
+          settling ? (settleMs - speedElapsedMs) / 1000.0f : 0.0f;
       if (liftEnabled) {
         measurement["liftRaw"] = values.liftRaw;
         measurement["liftVolts"] = values.liftVolts;
@@ -2924,7 +2947,7 @@ void updateWebServer() {
           MeasurementHeartbeatIntervalMs) {
     lastMeasurementHeartbeatAt = millis();
     JsonDocument heartbeat;
-    addTestProgress(heartbeat, settings, true, !testSamples.empty(), false);
+    addTestProgress(heartbeat, settings, true, testSampleCount > 0, false);
     heartbeat["controlError"] = testControlError;
     heartbeat["adsAvailable"] = isAdsConnected();
     heartbeat["adsError"] = getAdsError();
@@ -2946,10 +2969,13 @@ void updateWebServer() {
       heartbeat["steadyStateDrag"] = nullptr;
     }
     heartbeat["steadyState"] = steadyStateAchieved;
-    heartbeat["settling"] =
-        millis() - speedStepStartedAt <
-        settings.tunnelSettleSeconds * 1000U;
+    heartbeat["settling"] = settling;
+    heartbeat["settleRemainingSeconds"] =
+        settling ? (settleMs - speedElapsedMs) / 1000.0f : 0.0f;
     queueMeasurement(heartbeat);
+  }
+  if (testRunning && incrementResultCount == settings.stepIndex) {
+    advanceTestSpeed();
   }
   unlockState();
 
@@ -2969,16 +2995,6 @@ void updateWebServer() {
       measurementSocket.textAll(batch);
       pendingMeasurementBatch = "";
       pendingMeasurementCount = 0;
-    }
-  }
-  if (stopTunnel) {
-    const char *error = nullptr;
-    if (!stopWindTunnelControl(&error)) {
-      Serial.print("ERROR: Tunnel safe-stop failed: ");
-      Serial.println(error != nullptr ? error : "unknown error");
-    } else if (stopError != nullptr) {
-      Serial.print("ERROR: Speed sweep stopped: ");
-      Serial.println(stopError);
     }
   }
 }

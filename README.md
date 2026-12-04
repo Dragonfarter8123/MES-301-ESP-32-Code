@@ -9,6 +9,8 @@ amplifier's model, gain, and zero-load output offset against the hardware.
 For the circuit overview, development history, setbacks, and verification
 status, see [PROJECT_SUMMARY.md](./PROJECT_SUMMARY.md).
 
+> Local edit test: this note was added directly in the VS Code checkout.
+
 ## Files and settings
 
 - `src/main.cpp` calls the input, processing, and server modules.
@@ -143,16 +145,17 @@ For each test speed, the firmware fills the configured moving-average window
 with calibrated force samples. It then compares each sliding sub-window
 average with the full-window average and requires every lift and drag
 sub-average to remain within the configured absolute force tolerance for the
-continuous hold duration. The sub-window defaults to one second; if the full
-window is one second or less, the sub-window is one-fifth of the full window.
+continuous hold duration. Each sub-window is one second and the full window
+must be at least two seconds. The first full window that qualifies counts
+toward the hold duration.
 The tolerance is entered in the selected display unit (Newtons,
 pounds-force, or grams-force) and converted to Newtons for firmware
 evaluation. The moving-average window and hold duration are user-configurable.
 After each speed change, the tunnel settling delay must expire before
 steady-state checking or per-speed advancement can occur. The sweep advances
-on steady state or when the configured time limit at that speed expires; a
-timeout does not claim stability. Select **Never** to wait indefinitely at a
-speed until the steady-state condition is met.
+on steady state or when the configured time limit after settling expires; a
+timeout does not claim stability. Select **Never** to disable automatic
+timeouts. **Skip Current Increment** remains available in either mode.
 
 The dashboard's **Real-Time Measurement** page streams live ADS1115 data over
 a dedicated WebSocket while open and graphs raw lift/drag amplifier-output
@@ -171,8 +174,8 @@ Lift and drag steady-state calculations are independent; an unchecked channel
 is excluded from force and stability calculations and its sample fields are
 blank in the CSV. The steady-state display retains the most recently achieved
 value while the channel is waiting to stabilize at a new speed. Run Test also
-shows the current windspeed and increment progress, with a control to skip the
-current speed increment.
+shows the current windspeed, progress, and the outcome of each finished
+increment, with the steady lift and drag values when available.
 Test CSV downloads use one header and one row per sample. Each row repeats
 test setup values—including the selected calibration mode—and includes raw
 and filtered ADC counts, raw and filtered amplifier-output voltages,
@@ -182,7 +185,9 @@ Fields for disabled channels are blank.
 The CSV has columns, not multiple worksheets, and does not claim a measured
 airflow speed.
 `run_complete` and `sample_buffer_truncated` flag an in-progress export or
-data exceeding the in-memory sample limit. Starting another test before
+data exceeding the in-memory sample limit. The limit depends on available
+ESP32 memory; if reached, CSV logging stops but the sweep and live steady-state
+measurements continue. Starting another test before
 downloading the previous test's CSV prompts for confirmation because starting
 the new run replaces its in-memory data.
 Test Setup defaults to 21–36 mph in 5 mph steps (21, 26, 31, and 36 mph), a
@@ -203,9 +208,11 @@ Each speed first waits for the configured tunnel settling delay, then is held
 until steady state is reached or its configured wait limit expires. The final
 speed is held for the same condition. With a finite limit, the total configured
 sweep duration is limited to one hour; selecting Never removes the time-based
-advance and may leave the test waiting indefinitely. Start Test runs the
-sweep; Skip Current Increment advances to the next configured speed, and Stop
-Test stops it.
+advance on timeout and may leave the test waiting indefinitely. Start Test
+runs the sweep; Skip Current Increment advances to the next configured
+speed (or completes the sweep at the final speed), and End Test stops it.
+The firmware checks every requested increment against the DAC output range
+before commanding the first speed.
 Wind-tunnel hardware control is enabled in `Config.h`. The operator confirmed
 the tunnel's 0–10 V command range, 0 V off state, and manual operation up to
 9.10 V. Startup and Stop command 0 V; a test start sends the regression voltage

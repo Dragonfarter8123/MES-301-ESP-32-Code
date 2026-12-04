@@ -95,7 +95,7 @@
         <span class="online" id="connectionText">Connecting…</span>
         <label class="internal-testing-toggle"><input id="internalTestingToggle" type="checkbox" onchange="toggleInternalTesting(this.checked)"> Internal Testing</label>
         <button id="startBtn" onclick="startTest()">Start Test</button>
-        <button class="stop" id="stopBtn" onclick="stopTest()" disabled>Stop Test</button>
+        <button class="stop" id="stopBtn" onclick="stopTest()" disabled>End Test</button>
       </div>
     </div>
   </header>
@@ -194,6 +194,12 @@
           <div class="actions" style="margin-top: 12px">
             <button type="button" id="skipIncrementBtn" onclick="skipCurrentIncrement()" hidden>Skip Current Increment</button>
           </div>
+          <div class="table-wrap" id="incrementResultsPanel" hidden>
+            <table aria-label="Results by windspeed increment">
+              <thead><tr><th>Windspeed</th><th>Lift</th><th>Drag</th><th>Result</th></tr></thead>
+              <tbody id="incrementResults"></tbody>
+            </table>
+          </div>
           <div class="footer">Samples collected: <span id="sampleCount">0</span></div>
           <div class="actions"><button onclick="exportCSV()">Download CSV</button></div>
         </div>
@@ -250,7 +256,7 @@
                   </select>
                 </div>
                 <div>
-                  <label for="stabilizationSeconds">Time limit at each speed (seconds)</label>
+                  <label for="stabilizationSeconds">Time limit after settling (seconds)</label>
                   <input id="stabilizationSeconds" type="number" min="1" max="3600" step="1" value="120" required>
                 </div>
                 <div>
@@ -269,14 +275,14 @@
                 </div>
                 <div>
                   <label for="movingAverageWindow">Moving-average window (seconds)</label>
-                  <input id="movingAverageWindow" type="number" min="0.1" max="10" step="0.1" value="5" required>
+                  <input id="movingAverageWindow" type="number" min="2" max="10" step="0.1" value="5" required>
                 </div>
                 <div>
                   <label for="steadyStateHold">Required steady duration (seconds)</label>
                   <input id="steadyStateHold" type="number" min="1" max="3600" step="1" value="10" required>
                 </div>
               </div>
-              <div class="notice">After each speed change, the tunnel settles first. With a time limit, the test advances when steady state is reached or the limit expires. Choose Never to wait at that speed until steady state is reached.</div>
+              <div class="notice">After settling, the test compares one-second averages with the full moving average. It advances when steady state is reached or the time limit expires. Choose Never to wait without a limit, or skip the increment manually.</div>
             </div>
           </details>
           <div class="message" id="setupMessage" role="status" aria-live="polite"></div>
@@ -990,6 +996,7 @@
       $('overviewLift').textContent = '—';
       $('overviewDrag').textContent = '—';
       $('sampleCount').textContent = '0';
+      renderIncrementResults([]);
       $('currentTestSpeed').textContent = '—';
       $('testProgressLabel').textContent = '—';
       $('testProgress').value = 0;
@@ -1001,7 +1008,8 @@
       drawChart();
     }
 
-    function setRunning(next) {
+    function setRunning(next, completed = false) {
+      const changed = running !== next;
       if (!running && next) clearMeasurements();
       running = next;
       $('startBtn').disabled = running || startingTest;
@@ -1010,20 +1018,39 @@
       $('skipIncrementBtn').hidden = !running;
       $('skipIncrementBtn').disabled = !running;
       if (running) testHasProgress = true;
-      const completed = !running && samples.length > 0;
       $('testState').textContent = running ? 'Running' : completed ? 'Complete' : 'No active test';
-      $('measurementState').textContent = running
-        ? 'Test active · live stream'
-        : completed ? 'Test complete · results retained' : 'No active test';
-      if (running) {
-        $('steadyStateTestStatus').textContent = 'Checking steady state for the current speed…';
-      } else if (completed) {
-        $('steadyStateTestStatus').textContent = 'Test complete; final steady-state status is retained above.';
+      if (!running || changed) {
+        $('measurementState').textContent = running
+          ? 'Test active · live stream'
+          : completed ? 'Test complete · results retained' : 'No active test';
+        $('steadyStateTestStatus').textContent = running
+          ? 'Checking steady state for the current speed…'
+          : completed ? 'Sweep complete. See the results for each increment below.' : '';
       }
     }
 
+    let activeStepIndex = 0;
+
+    function renderIncrementResults(results) {
+      const rows = results.map(result => {
+        const row = document.createElement('tr');
+        [
+          `${Number(result.speed).toFixed(3).replace(/\.?0+$/, '')} mph`,
+          displayForce(result.lift),
+          displayForce(result.drag),
+          result.outcome
+        ].forEach(value => {
+          row.insertCell().textContent = value;
+        });
+        return row;
+      });
+      $('incrementResults').replaceChildren(...rows);
+      $('incrementResultsPanel').hidden = rows.length === 0;
+    }
+
     function updateTestProgress(data) {
-      if (data.running || data.testHasData) testHasProgress = true;
+      activeStepIndex = Number(data.testStepIndex) || 0;
+      if (data.running || data.testHasData || data.testCompleted) testHasProgress = true;
       const speed = Number(data.setpoint);
       if (!testHasProgress || !Number.isFinite(speed)) {
         $('currentTestSpeed').textContent = '—';
@@ -1082,18 +1109,6 @@
         }
         invalidField.reportValidity();
         setSetupMessage('Please correct the highlighted setting before starting.', true);
-        return;
-      }
-      if ($('steadyStateTimeoutMode').value !== 'never' &&
-          Number($('steadyStateHold').value) +
-            Number($('tunnelSettleSeconds').value) >
-            Number($('stabilizationSeconds').value)) {
-        showPage('setup');
-        $('advancedSettings').open = true;
-        $('steadyStateHold').setCustomValidity('Tunnel settling time plus required steady duration must not exceed the per-speed timeout.');
-        $('steadyStateHold').reportValidity();
-        $('steadyStateHold').setCustomValidity('');
-        setSetupMessage('The steady duration plus settling time must fit within the time limit at each speed.', true);
         return;
       }
       startingTest = true;
@@ -1194,20 +1209,18 @@
       button.disabled = true;
       try {
         testStateRevision++;
-        const result = await requestJson(API.skipIncrement, {
+        const result = await requestJson(`${API.skipIncrement}?step=${activeStepIndex}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: '{}'
         });
         testStateRevision++;
-        setRunning(Boolean(result.running));
+        setRunning(Boolean(result.running), Boolean(result.testCompleted));
         updateTestProgress(result);
         if (!result.running) disconnectMeasurementSocket();
-        $('steadyStateTestStatus').textContent = result.running
-          ? 'Skipped to the next windspeed increment.'
-          : result.testCompleted
-            ? 'Final increment skipped; test complete.'
-            : 'Could not advance to the next increment; the test has stopped.';
+        $('steadyStateTestStatus').textContent = result.controlError ||
+          (result.running ? 'Skipped to the next windspeed increment.' : 'Sweep complete.');
+        await refreshStatus();
       } catch (error) {
         $('steadyStateTestStatus').textContent =
           `Could not skip the current increment: ${error.message}`;
@@ -1725,8 +1738,12 @@
             $('showDrag').checked = status.showDrag !== false;
             updateMeasurementVisibility();
           }
-          setRunning(Boolean(status.running));
+          setRunning(Boolean(status.running), Boolean(status.testCompleted));
           updateTestProgress(status);
+          renderIncrementResults(status.incrementResults || []);
+          if (status.controlError) {
+            $('measurementState').textContent = status.controlError;
+          }
           if (status.running) {
             connectMeasurementSocket();
             if (!lastMeasurementReceivedAt) {

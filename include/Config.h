@@ -45,7 +45,6 @@ constexpr float DefaultTestSpeedIncrementMph = 5.0f;
 constexpr uint32_t DefaultTestMaxSpeedSeconds = 120;
 constexpr uint32_t DefaultTunnelSettleSeconds = 5;
 constexpr uint16_t DefaultMovingAverageWindowMs = 5000;
-constexpr uint16_t DefaultSteadyStateSubWindowMs = 1000;
 constexpr uint32_t DefaultSteadyStateHoldSeconds = 10;
 
 constexpr int DacI2cSdaPin = 26;
