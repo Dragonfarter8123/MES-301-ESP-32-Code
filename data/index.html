@@ -1531,10 +1531,13 @@
     function updateRealtimeCalibrationAverages(data) {
       const selection = JSON.stringify([
         data.calibrationTeam,
-        data.calibrationObject
+        data.calibrationObject,
+        data.liftForceOffsetNewtons,
+        data.dragForceOffsetNewtons
       ]);
       if (selection !== realtimeCalibrationAverageSelection) {
         calibratedForceAverageSamples = { lift: [], drag: [] };
+        lastRealtimeCalibrationSequence = null;
         realtimeCalibrationAverageSelection = selection;
       }
 
@@ -2336,13 +2339,16 @@
           } });
         }
         if ($('team').value === team && $('calibrationObject').value === object) {
+          latestRealtimeData = null;
+          resetRealtimeCalibrationAverages();
+          if (realtimeActive) renderRealtimeCalibratedForce();
           if (setZero) {
             const currentScale = forceUnitToNewtons(displayOffsetUnit);
             if (channels !== 'drag') lift.value = result.displayOffsets.lift / currentScale;
             if (channels !== 'lift') drag.value = result.displayOffsets.drag / currentScale;
           }
           message.textContent = setZero
-            ? 'Zero saved for the selected channels. This baseline will be used in Run Test.'
+            ? 'Zero saved for the selected channels. Real-Time Measurement and Run Test use this baseline.'
             : 'Display offsets saved.';
         }
       } catch (error) {
@@ -2450,20 +2456,52 @@
       }
     }
 
+    let exportingTestCsv = false;
+
     async function exportCSV() {
+      if (exportingTestCsv) return;
+      exportingTestCsv = true;
       const revision = testStateRevision;
       try {
-        const response = await fetch(API.csv, { cache: 'no-store' });
-        if (!response.ok) {
-          const error = await response.json().catch(() => ({}));
-          throw new Error(error.error || `HTTP ${response.status}`);
-        }
-        downloadBlob(await response.blob(), 'wind-tunnel-data.csv');
+        const pages = [];
+        let offset = 0;
+        let run = '';
+        let count = 0;
+        do {
+          const query = new URLSearchParams({ offset, run, count });
+          const response = await fetch(`${API.csv}?${query}`, { cache: 'no-store' });
+          if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.error || `HTTP ${response.status}`);
+          }
+          const page = await response.blob();
+          const expectedBytes = Number(response.headers.get('Content-Length'));
+          if (page.size === 0 || (expectedBytes > 0 && page.size !== expectedBytes)) {
+            throw new Error('The transfer was incomplete. Try downloading again.');
+          }
+          const pageRun = response.headers.get('X-CSV-Run');
+          const pageCount = Number(response.headers.get('X-CSV-Sample-Count'));
+          const nextOffset = Number(response.headers.get('X-CSV-Next-Offset'));
+          if (!pageRun || !Number.isSafeInteger(pageCount) ||
+              !Number.isSafeInteger(nextOffset) || nextOffset > pageCount ||
+              (pageCount > offset && nextOffset <= offset) ||
+              (offset > 0 && (pageRun !== run || pageCount !== count))) {
+            throw new Error('The ESP32 returned inconsistent CSV data.');
+          }
+          pages.push(page);
+          run = pageRun;
+          count = pageCount;
+          offset = nextOffset;
+        } while (offset < count);
+        downloadBlob(new Blob(pages, { type: 'text/csv;charset=utf-8' }),
+          'wind-tunnel-data.csv');
         if (!running && revision === testStateRevision) {
           hasUndownloadedTest = false;
         }
       } catch (error) {
         window.alert(`Could not download test CSV: ${error.message}`);
+      } finally {
+        exportingTestCsv = false;
       }
     }
 

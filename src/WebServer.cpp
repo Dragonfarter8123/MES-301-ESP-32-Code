@@ -24,6 +24,11 @@
 #include "WindTunnelControl.h"
 
 namespace {
+struct ForceDisplayOffsets {
+  float lift = 0.0f;
+  float drag = 0.0f;
+};
+
 struct TestSettings {
   float startSpeedMph = Config::DefaultTestStartSpeedMph;
   float endSpeedMph = Config::DefaultTestEndSpeedMph;
@@ -42,6 +47,7 @@ struct TestSettings {
   String airfoil = "NACA 4424";
   String calibrationMode = "standard";
   String units = "g";
+  ForceDisplayOffsets displayOffsets;
 };
 
 struct CalibrationPoint {
@@ -55,11 +61,6 @@ struct CalibrationLine {
   double intercept = 0.0;
 };
 
-struct ForceDisplayOffsets {
-  float lift = 0.0f;
-  float drag = 0.0f;
-};
-
 constexpr uint32_t ZeroCaptureDurationMs = 8000;
 struct ZeroCapture {
   uint32_t id = 0;
@@ -67,8 +68,8 @@ struct ZeroCapture {
   uint32_t lastSampleAt = 0;
   uint32_t lastSequence = 0;
   uint32_t count = 0;
-  double liftSum = 0.0;
-  double dragSum = 0.0;
+  double liftForceSum = 0.0;
+  double dragForceSum = 0.0;
   bool interrupted = false;
   String team;
   String object;
@@ -201,6 +202,8 @@ struct CsvStreamState {
   String setup;
   String pending;
 };
+
+constexpr size_t CsvSetupColumnCount = 21;
 
 IncrementResult incrementResults[MaxSpeedIncrements + 1];
 uint32_t incrementResultCount = 0;
@@ -937,7 +940,8 @@ float calibratedForceFromVoltage(
 }
 
 float calibratedForceNewtons(const TeamRecord *team, const String &object,
-                             float adcOutputVolts, bool lift) {
+                             const MeasurementValues &values, bool lift) {
+  const float adcOutputVolts = lift ? values.liftVolts : values.dragVolts;
   if (team == nullptr || !isfinite(adcOutputVolts)) return NAN;
   const std::vector<CalibrationPoint> *points =
       calibrationForObject(*team, object);
@@ -1322,6 +1326,8 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
     return;
   }
 
+  requested.displayOffsets =
+      displayOffsetsForObject(findTeam(requested.team), requested.airfoil);
   settings = requested;
   // Allocate once rather than growing a vector mid-test. Keep heap available
   // for Wi-Fi and WebSocket traffic, and do not overwrite an active CSV export.
@@ -1774,6 +1780,7 @@ void broadcastRealtimeInputs() {
   float dragForceNewtons = NAN;
   float liftAmplifierInputVolts = NAN;
   float dragAmplifierInputVolts = NAN;
+  ForceDisplayOffsets offsets;
   if (lockState()) {
     calibrationTeam =
         realtimeSelectionReceived ? realtimeCalibrationTeam : currentTeam;
@@ -1786,14 +1793,16 @@ void broadcastRealtimeInputs() {
         readings.lift.volts, true, liftAmplifierInputVolts);
     amplifierInputVoltageFromAdc(
         readings.drag.volts, false, dragAmplifierInputVolts);
-    calculateCalibratedForce =
-        realtimeForceEnabled && forceCalibrationReadyForRealtime;
+    const MeasurementValues values = getMeasurementValues();
+    calculateCalibratedForce = realtimeForceEnabled &&
+        forceCalibrationReadyForRealtime && values.hasSample &&
+        millis() - values.sampledAtMs <= 1000U;
     if (calculateCalibratedForce) {
-      const ForceDisplayOffsets offsets = displayOffsetsForObject(team, calibrationObject);
+      offsets = displayOffsetsForObject(team, calibrationObject);
       liftForceNewtons = calibratedForceNewtons(
-          team, calibrationObject, readings.lift.volts, true) + offsets.lift;
+          team, calibrationObject, values, true) + offsets.lift;
       dragForceNewtons = calibratedForceNewtons(
-          team, calibrationObject, readings.drag.volts, false) + offsets.drag;
+          team, calibrationObject, values, false) + offsets.drag;
     }
     unlockState();
   }
@@ -1801,6 +1810,8 @@ void broadcastRealtimeInputs() {
   response["calibrationObject"] = calibrationObject;
   response["forceCalibrationReady"] = forceCalibrationReadyForRealtime;
   response["calibratedForceRequested"] = forceDisplayRequested;
+  response["liftForceOffsetNewtons"] = offsets.lift;
+  response["dragForceOffsetNewtons"] = offsets.drag;
   if (isfinite(liftAmplifierInputVolts)) {
     response["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
   } else {
@@ -1982,6 +1993,13 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
       sendError(request, 503, "Wait for fresh load-cell readings before setting zero.");
       return;
     }
+    const TeamRecord *team = findTeam(currentTeam);
+    if ((saveLift && !isfinite(calibratedForceNewtons(team, object, values, true))) ||
+        (saveDrag && !isfinite(calibratedForceNewtons(team, object, values, false)))) {
+      unlockState();
+      sendError(request, 409, "Calibrate the selected channels before setting zero.");
+      return;
+    }
     zeroCapture = ZeroCapture{};
     if (++nextZeroCaptureId == 0) ++nextZeroCaptureId;
     zeroCapture.id = nextZeroCaptureId;
@@ -2032,22 +2050,9 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
       sendError(request, 503, "Not enough continuous load-cell readings to set zero. Try again.");
       return;
     }
-    // The force conversion is linear, so converting the mean ADC voltage
-    // gives the mean un-tared force shown in Real-Time Measurement.
-    const float liftForce = saveLift
-        ? calibratedForceNewtons(updated, object,
-              zeroCapture.liftSum / zeroCapture.count, true) : 0.0f;
-    const float dragForce = saveDrag
-        ? calibratedForceNewtons(updated, object,
-              zeroCapture.dragSum / zeroCapture.count, false) : 0.0f;
-    if (!isfinite(liftForce) || !isfinite(dragForce)) {
-      unlockState();
-      sendError(request, 409, "Calibrate the selected channels before setting zero.");
-      return;
-    }
     ForceDisplayOffsets &offsets = displayOffsetsForObject(*updated, object);
-    if (saveLift) offsets.lift = -liftForce;
-    if (saveDrag) offsets.drag = -dragForce;
+    if (saveLift) offsets.lift = -zeroCapture.liftForceSum / zeroCapture.count;
+    if (saveDrag) offsets.drag = -zeroCapture.dragForceSum / zeroCapture.count;
   } else if (manualOffsets) {
     ForceDisplayOffsets &offsets = displayOffsetsForObject(*updated, object);
     offsets.lift = liftOffset;
@@ -2653,8 +2658,7 @@ void handleStatus(AsyncWebServerRequest *request) {
                       : "standard";
   const bool teamForceCalibrationReady =
       forceCalibrationReady(team, selectedObject);
-  const ForceDisplayOffsets offsets =
-      displayOffsetsForObject(findTeam(current.team), current.airfoil);
+  const ForceDisplayOffsets &offsets = current.displayOffsets;
   JsonArray results = response["incrementResults"].to<JsonArray>();
   for (uint32_t i = 0; i < incrementResultCount; ++i) {
     const IncrementResult &result = incrementResults[i];
@@ -2719,7 +2723,8 @@ String csvNumber(float value, unsigned int decimals) {
 
 bool nextTestCsvRow(CsvStreamState &stream) {
   String fields[15];
-  if (!stream.setupWritten) {
+  const bool setupRow = !stream.setupWritten;
+  if (setupRow) {
     stream.setupWritten = true;
     fields[0] = "Setup";
   } else if (stream.nextIncrement < stream.incrementCount) {
@@ -2761,11 +2766,23 @@ bool nextTestCsvRow(CsvStreamState &stream) {
     stream.pending += field;
     stream.pending += ',';
   }
-  stream.pending += stream.setup;
+  if (setupRow) {
+    stream.pending += stream.setup;
+  } else {
+    // Setup metadata is written once; keep the remaining rows rectangular.
+    for (size_t column = 1; column < CsvSetupColumnCount; ++column) {
+      stream.pending += ',';
+    }
+    stream.pending += "\r\n";
+  }
   return true;
 }
 
 void handleExport(AsyncWebServerRequest *request) {
+  constexpr size_t PageSampleCount = 48;
+  const auto *offsetParam = request->getParam("offset");
+  const bool paged = offsetParam != nullptr;
+  const size_t offset = paged ? offsetParam->value().toInt() : 0;
   auto stream = std::make_shared<CsvStreamState>();
   if (!lockState()) {
     sendError(request, 503, "Test data is unavailable");
@@ -2777,8 +2794,21 @@ void handleExport(AsyncWebServerRequest *request) {
     return;
   }
   stream->samples = testSamples;
-  stream->sampleCount = testSampleCount;
-  stream->incrementCount = incrementResultCount;
+  const String runId(testStartedAt);
+  size_t snapshotCount = testSampleCount;
+  if (paged && offset > 0) {
+    const auto *run = request->getParam("run");
+    const auto *count = request->getParam("count");
+    snapshotCount = count != nullptr ? count->value().toInt() : 0;
+    if (run == nullptr || run->value() != runId ||
+        snapshotCount > testSampleCount || offset >= snapshotCount) {
+      unlockState();
+      sendError(request, 409, "The test changed during download. Download its CSV again.");
+      return;
+    }
+  }
+  stream->sampleCount = paged ? min(snapshotCount, offset + PageSampleCount) : snapshotCount;
+  stream->incrementCount = offset == 0 ? incrementResultCount : 0;
   for (size_t index = 0; index < stream->incrementCount; ++index) {
     stream->increments[index] = incrementResults[index];
   }
@@ -2788,7 +2818,7 @@ void handleExport(AsyncWebServerRequest *request) {
   const char *runState = testRunning ? "Running" : completed ? "Complete" : "Stopped";
   unlockState();
 
-  const String setupFields[] = {
+  const String setupFields[CsvSetupColumnCount] = {
       csvEscapeField(test.team), csvEscapeField(test.airfoil),
       csvEscapeField(test.units), csvEscapeField(test.calibrationMode),
       String(test.startSpeedMph, 3), String(test.endSpeedMph, 3),
@@ -2800,15 +2830,15 @@ void handleExport(AsyncWebServerRequest *request) {
       String(Config::ConfiguredLoadCellExcitationVolts, 2),
       "A3 single-ended", "A0 single-ended", runState,
       completed ? "true" : "false", truncated ? "true" : "false",
-      String(stream->sampleCount),
+      String(snapshotCount),
   };
-  for (size_t index = 0; index < sizeof(setupFields) / sizeof(setupFields[0]); ++index) {
+  for (size_t index = 0; index < CsvSetupColumnCount; ++index) {
     if (index > 0) stream->setup += ',';
     stream->setup += setupFields[index];
   }
   stream->setup += "\r\n";
 
-  stream->pending =
+  constexpr char header[] =
       "record_type,elapsed_ms,setpoint_speed_mph,increment_result,"
       "lift_force_newtons,drag_force_newtons,lift_adc_raw_counts,"
       "drag_adc_raw_counts,lift_amplifier_output_raw_v,drag_amplifier_output_raw_v,"
@@ -2821,8 +2851,21 @@ void handleExport(AsyncWebServerRequest *request) {
       "configured_load_cell_excitation_v,lift_ads_input,drag_ads_input,run_status,"
       "run_complete,sample_buffer_truncated,samples_exported\r\n";
 
-  AsyncWebServerResponse *response = request->beginChunkedResponse(
-      "text/csv; charset=utf-8",
+  // Count the same snapshot without buffering the full file in ESP32 RAM.
+  stream->setupWritten = offset != 0;
+  stream->nextSample = offset;
+  size_t contentLength = offset == 0 ? sizeof(header) - 1 : 0;
+  while (nextTestCsvRow(*stream)) {
+    contentLength += stream->pending.length();
+    stream->pending = "";
+  }
+  stream->setupWritten = offset != 0;
+  stream->nextIncrement = 0;
+  stream->nextSample = offset;
+  if (offset == 0) stream->pending = header;
+
+  AsyncWebServerResponse *response = request->beginResponse(
+      "text/csv; charset=utf-8", contentLength,
       [stream](uint8_t *buffer, size_t maxLength, size_t) -> size_t {
         size_t written = 0;
         while (written < maxLength) {
@@ -2834,6 +2877,16 @@ void handleExport(AsyncWebServerRequest *request) {
         }
         return written;
       });
+  if (response == nullptr) {
+    sendError(request, 503, "Not enough memory to start the CSV download.");
+    return;
+  }
+  response->addHeader("Cache-Control", "no-store");
+  if (paged) {
+    response->addHeader("X-CSV-Run", runId);
+    response->addHeader("X-CSV-Sample-Count", String(snapshotCount));
+    response->addHeader("X-CSV-Next-Offset", String(stream->sampleCount));
+  }
   response->addHeader("Content-Disposition",
                       "attachment; filename=wind-tunnel-data.csv");
   request->send(response);
@@ -2971,11 +3024,22 @@ void updateWebServer() {
         captureNow - zeroCapture.lastSampleAt > 1000U) {
       zeroCapture.interrupted = true;
     } else if (!zeroCapture.interrupted && values.sequence != zeroCapture.lastSequence) {
-      zeroCapture.lastSequence = values.sequence;
-      zeroCapture.lastSampleAt = values.sampledAtMs;
-      zeroCapture.liftSum += values.liftAdcVolts;
-      zeroCapture.dragSum += values.dragAdcVolts;
-      ++zeroCapture.count;
+      const TeamRecord *team = findTeam(zeroCapture.team);
+      // Capture calibrated force before the saved tare is applied, so setting
+      // zero again replaces the tare rather than adding another correction.
+      const float lift = zeroCapture.channels != "drag"
+          ? calibratedForceNewtons(team, zeroCapture.object, values, true) : 0.0f;
+      const float drag = zeroCapture.channels != "lift"
+          ? calibratedForceNewtons(team, zeroCapture.object, values, false) : 0.0f;
+      if (!isfinite(lift) || !isfinite(drag)) {
+        zeroCapture.interrupted = true;
+      } else {
+        zeroCapture.lastSequence = values.sequence;
+        zeroCapture.lastSampleAt = values.sampledAtMs;
+        zeroCapture.liftForceSum += lift;
+        zeroCapture.dragForceSum += drag;
+        ++zeroCapture.count;
+      }
     }
   }
   const bool activeChannels = settings.showLift || settings.showDrag;
@@ -3017,13 +3081,11 @@ void updateWebServer() {
     const bool dragEnabled = settings.showDrag;
     const float liftInstant =
         liftEnabled && team != nullptr
-            ? calibratedForceNewtons(team, settings.airfoil, values.liftVolts,
-                                     true)
+            ? calibratedForceNewtons(team, settings.airfoil, values, true)
             : NAN;
     const float dragInstant =
         dragEnabled && team != nullptr
-            ? calibratedForceNewtons(team, settings.airfoil, values.dragVolts,
-                                     false)
+            ? calibratedForceNewtons(team, settings.airfoil, values, false)
             : NAN;
     const bool liftCalibrated = isfinite(liftInstant);
     const bool dragCalibrated = isfinite(dragInstant);
@@ -3094,8 +3156,7 @@ void updateWebServer() {
     }
 
     if (measurementSocket.count() > 0) {
-      const ForceDisplayOffsets offsets =
-          displayOffsetsForObject(team, settings.airfoil);
+      const ForceDisplayOffsets &offsets = settings.displayOffsets;
       JsonDocument measurement;
       addTestProgress(measurement, settings, true, true, false);
       measurement["controlError"] = testControlError;
@@ -3162,8 +3223,7 @@ void updateWebServer() {
       millis() - lastMeasurementHeartbeatAt >=
           MeasurementHeartbeatIntervalMs) {
     lastMeasurementHeartbeatAt = millis();
-    const ForceDisplayOffsets offsets =
-        displayOffsetsForObject(findTeam(settings.team), settings.airfoil);
+    const ForceDisplayOffsets &offsets = settings.displayOffsets;
     JsonDocument heartbeat;
     addTestProgress(heartbeat, settings, true, testSampleCount > 0, false);
     heartbeat["controlError"] = testControlError;

@@ -183,10 +183,12 @@ shows the current windspeed, progress, and the outcome of each finished
 increment, with the steady lift and drag values when available.
 The test CSV uses one header. Filter `record_type` for **Setup**, **Increment**
 (steady, timed out, or skipped), or **Sample**. Test setup and run status
-are included even if no samples were logged. Sample rows include elapsed
+appear once in the Setup row, even if no samples were logged. Sample rows include elapsed
 time, commanded speed (not measured airflow), raw and filtered ADC readings,
 and calibrated force in newtons. Increment rows contain the steady-state
 forces when available. Unavailable values are blank.
+The dashboard downloads samples in small batches and assembles one CSV in
+the browser, so the ESP32 does not have to send the entire log in one request.
 `run_status` distinguishes running, stopped, and completed tests;
 `sample_buffer_truncated` flags when data exceeded the in-memory log limit.
 The limit depends on available
