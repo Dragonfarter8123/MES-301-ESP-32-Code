@@ -65,5 +65,4 @@ constexpr bool TunnelHardwareControlEnabled = true;
 constexpr bool TunnelSafetyPrerequisitesVerified = true;
 constexpr bool TunnelSafeStopVerified = true;
 constexpr float TunnelSafeStopVoltage = 0.0f;
-constexpr bool DacBenchTestEnabled = true;
 }  // namespace Config

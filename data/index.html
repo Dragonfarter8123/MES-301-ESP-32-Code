@@ -615,9 +615,8 @@
       try {
         const status = await requestJson(API.dacStatus, { cache: 'no-store' });
         updateDacTestStatus(status);
-        $('dacTestMessage').textContent = status.dacBenchTestEnabled
-          ? `${status.dacType || 'DAC'} at ${status.dacAddress || 'unknown address'} · output channel ${status.dacChannel ?? 0}.`
-          : 'DAC bench testing is disabled in firmware configuration.';
+        $('dacTestMessage').textContent =
+          `${status.dacType || 'DAC'} at ${status.dacAddress || 'unknown address'} · output channel ${status.dacChannel ?? 0}.`;
       } catch (error) {
         $('dacTestStatus').textContent = 'DAC status unavailable';
         $('dacTestMessage').textContent =
@@ -810,10 +809,6 @@
           'Complete all three safety checks before starting.', true);
         return;
       }
-      if (!window.confirm(
-        'This will command DAC VOUT0 from 0 V through 10 V. Confirm the H-6910 is disconnected and the divider is wired as described.'
-      )) return;
-
       amplifierCalibrationInProgress = true;
       amplifierCalibrationCancelled = false;
       $('startAmplifierCalibrationButton').disabled = true;
@@ -838,16 +833,6 @@
             !Number.isInteger(minimumSamples) || minimumSamples < 1) {
           throw new Error('Firmware returned an invalid calibration sweep plan.');
         }
-        const status = await requestJson(API.dacStatus, { cache: 'no-store' });
-        if (!status.dacBenchTestEnabled || !status.dacConnected) {
-          throw new Error('DAC bench mode is disabled or the DAC is not connected.');
-        }
-        if (status.running || status.benchTestActive) {
-          throw new Error(
-            'Stop the tunnel test and any existing DAC bench command before calibrating.'
-          );
-        }
-
         for (let index = 0; index < pointCount; index++) {
           if (amplifierCalibrationCancelled) {
             throw new Error('Calibration cancelled.');

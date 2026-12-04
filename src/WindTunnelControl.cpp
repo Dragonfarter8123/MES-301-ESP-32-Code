@@ -180,23 +180,10 @@ float getCommandedDACVoltage() {
 }
 
 bool setDACBenchTestVoltage(float voltage, const char **error) {
-  if (!Config::DacBenchTestEnabled ||
-      Config::TunnelHardwareControlEnabled) {
-    if (error != nullptr) {
-      *error = "DAC bench-test mode is disabled in Config.h.";
-    }
-    return false;
-  }
   if (!isfinite(voltage) || voltage < 0.0f ||
       voltage > Config::DacOutputRangeVolts) {
     if (error != nullptr) {
       *error = "Bench voltage must be between 0 and 10 V.";
-    }
-    return false;
-  }
-  if (getWindTunnelControlStatus().running) {
-    if (error != nullptr) {
-      *error = "Stop the test before using DAC bench-test mode.";
     }
     return false;
   }
@@ -222,19 +209,6 @@ bool setDACBenchTestVoltage(float voltage, const char **error) {
 }
 
 bool stopDACBenchTest(const char **error) {
-  if (!Config::DacBenchTestEnabled ||
-      Config::TunnelHardwareControlEnabled) {
-    if (error != nullptr) {
-      *error = "DAC bench-test mode is disabled in Config.h.";
-    }
-    return false;
-  }
-  if (getWindTunnelControlStatus().running) {
-    if (error != nullptr) {
-      *error = "Stop the test before using DAC bench-test mode.";
-    }
-    return false;
-  }
   if (!setDACVoltage(0.0f)) {
     if (error != nullptr) {
       *error = "Could not send the 0 V bench-test command.";
@@ -355,13 +329,11 @@ void initializeWindTunnelControl() {
   controlStartedAt = 0;
   portEXIT_CRITICAL(&controlMux);
 
-  const bool shouldInitializeDac =
-      Config::TunnelHardwareControlEnabled || Config::DacBenchTestEnabled;
-  bool dacReady = shouldInitializeDac && initializeDAC();
+  bool dacReady = initializeDAC();
   if (dacMutex == nullptr) {
     Serial.println("ERROR: Could not create the DAC bus mutex.");
   }
-  if (shouldInitializeDac && !dacReady) {
+  if (!dacReady) {
     Serial.println("ERROR: DFR0971 DAC initialization failed.");
   }
   if (dacReady && Config::TunnelHardwareControlEnabled &&

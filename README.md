@@ -279,27 +279,24 @@ back its voltage. A multimeter is required to verify the physical output.
 1. Leave the H-6910 disconnected from both DAC output channels.
 2. Verify the ADS1115/display GPIO21/22 bus, DAC GPIO26/27 bus, and their
    power/ground wiring. For isolated bench testing only, disconnect VOUT0 from
-   the H-6910 and set `TunnelHardwareControlEnabled = false`.
+   the H-6910.
 3. Build and upload the firmware. The DAC bus waits 500 ms before
    initialization to let its external supply stabilize. Startup only
    initializes and configures the DAC; it does not automatically command a
    test voltage.
 4. Request `GET /api/i2c/scan` and verify the ADS1115 at `0x48` and DFR0997
    at `0x2C` on GPIO21/22, and the DFR0971 at `0x5F` on GPIO26/27.
-5. With bench mode enabled, send `POST /api/tunnel/bench-output` with a JSON
-   body such as `{"voltage":5}`. Measure VOUT0 relative to DAC GND with a
-   multimeter; the GP8403 DAC has no analog output readback.
+5. Send `POST /api/tunnel/bench-output` with a JSON body such as
+   `{"voltage":5}`. Measure VOUT0 relative to DAC GND with a multimeter; the
+   GP8403 DAC has no analog output readback.
 6. Send `POST /api/tunnel/bench-stop` and verify the output is 0 V with the
    meter. Keep the H-6910 disconnected during bench testing.
-7. Set `DacBenchTestEnabled = false` after bench testing.
 
-The dashboard's **Internal Testing** checkbox reveals a **DAC Test** tab only
-when hardware tunnel control is disabled. It supports explicit 0–10 V VOUT0
-commands and a return-to-zero/stop action.
+The dashboard's **Internal Testing** checkbox reveals the **DAC Test** and
+**Amplifier Calibration** tabs. DAC commands directly set VOUT0 within its
+0–10 V range and are not disabled by the tunnel-control configuration. The
+amplifier calibration sweep requires its three wiring-confirmation checkboxes.
 ADS1115 real-time readings are read-only and do not inject or override sensor readings.
-Bench controls are available only when `DacBenchTestEnabled` is true and
-`TunnelHardwareControlEnabled` is false. Bench commands cannot be used
-concurrently with hardware tunnel mode.
 
 Team API: `GET /api/teams`, `POST /api/teams` with `{"name":"Team name"}`,
 and `POST /api/team/select` with `{"name":"Team name"}`. Calibration status is
@@ -309,7 +306,8 @@ available from `GET /api/calibration`; save a calibration with an `object`, a
 
 Tunnel API: `POST /api/tunnel/set-speed` with
 `{"targetSpeedMph":30}`, `POST /api/tunnel/start`, `POST /api/tunnel/stop`,
-`GET /api/tunnel/status`, and the config-gated bench routes
+`GET /api/tunnel/status`, `POST /api/tunnel/bench-output`, and
+`POST /api/tunnel/bench-stop`.
 `POST /api/tunnel/bench-output` with `{"voltage":5}` (any 0–10 V value) and
 `POST /api/tunnel/bench-stop`. Status distinguishes calculated voltage,
 commanded voltage, and voltage measurement verification. Commanding the DAC

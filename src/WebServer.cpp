@@ -880,8 +880,6 @@ void addTunnelStatus(JsonDocument &response) {
   response["dacType"] = "DFRobot DFR0971";
   response["dacAddress"] = dacAddress;
   response["dacChannel"] = Config::DacOutputChannel;
-  response["dacBenchTestEnabled"] =
-      Config::DacBenchTestEnabled && !Config::TunnelHardwareControlEnabled;
   response["targetSpeedMph"] = status.targetSpeedMph;
   response["calibratedSpeedMph"] = status.targetSpeedMph;
   if (status.calculationAvailable) {
@@ -1259,10 +1257,6 @@ void handleTunnelStop(AsyncWebServerRequest *request) {
 
 void handleDacBenchOutput(AsyncWebServerRequest *request, uint8_t *body,
                           size_t length, size_t index, size_t total) {
-  if (!Config::DacBenchTestEnabled) {
-    sendError(request, 403, "DAC bench-test mode is disabled in Config.h.");
-    return;
-  }
   if (index != 0 || length != total || total > 1024) {
     sendError(request, 400, "Invalid or oversized request body");
     return;
@@ -1389,12 +1383,6 @@ void handleSaveAmplifierInputOffset(AsyncWebServerRequest *request,
 void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
                                     uint8_t *body, size_t length,
                                     size_t index, size_t total) {
-  if (!Config::DacBenchTestEnabled ||
-      Config::TunnelHardwareControlEnabled) {
-    sendError(request, 403,
-              "Amplifier calibration requires DAC bench-test mode.");
-    return;
-  }
   if (index != 0 || length != total || total > 8192) {
     sendError(request, 400, "Invalid or oversized request body");
     return;
@@ -1458,12 +1446,6 @@ void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
 
   if (!lockState()) {
     sendError(request, 503, "Amplifier calibration state is unavailable");
-    return;
-  }
-  if (testRunning || getWindTunnelControlStatus().running) {
-    unlockState();
-    sendError(request, 409,
-              "Stop the active test before saving amplifier calibration.");
     return;
   }
   if (!writeAmplifierCalibration(liftPoints, dragPoints,
