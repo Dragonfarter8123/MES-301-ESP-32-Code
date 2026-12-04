@@ -2110,7 +2110,7 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
     const JsonVariantConst calibrationsValue = item["calibrations"];
     const JsonVariantConst legacyCalibrationValue = item["calibration"];
     if (!calibrationsValue.isNull()) {
-      if (!calibrationsValue.is<JsonArray>()) {
+      if (!calibrationsValue.is<JsonArrayConst>()) {
         sendError(request, 400,
                   "Team object calibrations must be an array.");
         return;
@@ -2142,7 +2142,7 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
         const String mode = calibration["mode"] | "standard";
         const JsonVariantConst pointsValue = calibration["points"];
         if (!validCalibrationMode(mode) ||
-            (!pointsValue.isNull() && !pointsValue.is<JsonArray>())) {
+            (!pointsValue.isNull() && !pointsValue.is<JsonArrayConst>())) {
           sendError(request, 400,
                     "Object calibration mode or points are invalid.");
           return;
@@ -2150,7 +2150,7 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
         std::vector<CalibrationPoint> *points =
             calibrationForObject(team, object);
         setCalibrationModeForObject(team, object, mode);
-        if (pointsValue.is<JsonArray>()) {
+        if (pointsValue.is<JsonArrayConst>()) {
           const JsonArrayConst entries = pointsValue.as<JsonArrayConst>();
           if (entries.size() > MaxCalibrationPoints) {
             sendError(request, 400,
@@ -2170,7 +2170,7 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
         }
       }
     } else if (!legacyCalibrationValue.isNull()) {
-      if (!legacyCalibrationValue.is<JsonArray>()) {
+      if (!legacyCalibrationValue.is<JsonArrayConst>()) {
         sendError(request, 400,
                   "Legacy team calibration must be an array.");
         return;
@@ -2200,8 +2200,8 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
   JsonObjectConst amplifier = document["amplifierCalibration"];
   const JsonVariantConst liftValue = amplifier["lift"];
   const JsonVariantConst dragValue = amplifier["drag"];
-  if ((!liftValue.isNull() && !liftValue.is<JsonArray>()) ||
-      (!dragValue.isNull() && !dragValue.is<JsonArray>())) {
+  if ((!liftValue.isNull() && !liftValue.is<JsonArrayConst>()) ||
+      (!dragValue.isNull() && !dragValue.is<JsonArrayConst>())) {
     sendError(request, 400,
               "Amplifier calibration channels must be arrays when present.");
     return;
@@ -2217,13 +2217,13 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
   std::vector<AmplifierCalibration::Point> importedDrag;
   CalibrationPolynomial liftFit;
   CalibrationPolynomial dragFit;
-  if (liftValue.is<JsonArray>()) {
+  if (liftValue.is<JsonArrayConst>()) {
     for (JsonObjectConst item : liftValue.as<JsonArrayConst>()) {
       importedLift.push_back({item["inputVolts"] | NAN,
                               item["adcOutputVolts"] | NAN});
     }
   }
-  if (dragValue.is<JsonArray>()) {
+  if (dragValue.is<JsonArrayConst>()) {
     for (JsonObjectConst item : dragValue.as<JsonArrayConst>()) {
       importedDrag.push_back({item["inputVolts"] | NAN,
                               item["adcOutputVolts"] | NAN});
