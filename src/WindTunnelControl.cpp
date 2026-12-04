@@ -251,10 +251,7 @@ bool stopDACBenchTest(const char **error) {
 }
 
 float mphToRPM(float mph) {
-  if (!isfinite(mph) || mph < Config::MinTunnelSpeedMph ||
-      mph > Config::MaxTunnelSpeedMph) {
-    return NAN;
-  }
+  if (!isfinite(mph) || mph < 0.0f) return NAN;
 
   float speeds[SpeedRpmDataCount];
   float rpms[SpeedRpmDataCount];
@@ -267,7 +264,7 @@ float mphToRPM(float mph) {
   if (mph < speeds[0]) {
     const float fraction = (mph - speeds[0]) / (speeds[1] - speeds[0]);
     rpm = rpms[0] + fraction * (rpms[1] - rpms[0]);
-    return isfinite(rpm);
+    return isfinite(rpm) && rpm >= 0.0f ? rpm : NAN;
   }
   return interpolate(mph, rpm, SpeedRpmData[0].mph,
                      SpeedRpmData[SpeedRpmDataCount - 1].mph, speeds, rpms,
@@ -296,31 +293,46 @@ float rpmToVoltage(float rpm) {
 }
 
 float mphToVoltage(float mph) {
-  if (!isfinite(mph) || mph < Config::MinTunnelSpeedMph ||
-      mph > Config::MaxTunnelSpeedMph) {
+  if (!isfinite(mph) || mph < 0.0f ||
+      DacCalibration::SpeedVoltageDataCount < 2) {
     return NAN;
   }
 
-  float speeds[DacCalibration::SpeedVoltageDataCount];
-  float voltages[DacCalibration::SpeedVoltageDataCount];
+  double sumSpeed = 0.0;
+  double sumVoltage = 0.0;
+  double sumSpeedSquared = 0.0;
+  double sumSpeedVoltage = 0.0;
   for (size_t i = 0; i < DacCalibration::SpeedVoltageDataCount; ++i) {
-    speeds[i] = DacCalibration::SpeedVoltageData[i].mph;
-    voltages[i] = DacCalibration::SpeedVoltageData[i].voltage;
+    const double speed = DacCalibration::SpeedVoltageData[i].mph;
+    const double voltage = DacCalibration::SpeedVoltageData[i].voltage;
+    sumSpeed += speed;
+    sumVoltage += voltage;
+    sumSpeedSquared += speed * speed;
+    sumSpeedVoltage += speed * voltage;
+  }
+  const double count = DacCalibration::SpeedVoltageDataCount;
+  const double denominator =
+      count * sumSpeedSquared - sumSpeed * sumSpeed;
+  if (!isfinite(denominator) || fabs(denominator) < 1e-12) {
+    return NAN;
   }
 
-  if (mph < speeds[0]) {
-    const float fraction = (mph - speeds[0]) / (speeds[1] - speeds[0]);
-    const float voltage =
-        voltages[0] + fraction * (voltages[1] - voltages[0]);
-    return isfinite(voltage) ? voltage : NAN;
+  const double slope =
+      (count * sumSpeedVoltage - sumSpeed * sumVoltage) / denominator;
+  const double intercept = (sumVoltage - slope * sumSpeed) / count;
+  const double fittedVoltage = slope * mph + intercept;
+  constexpr double FitBoundaryToleranceVolts = 0.001;
+  if (!isfinite(fittedVoltage) ||
+      fittedVoltage < -FitBoundaryToleranceVolts ||
+      fittedVoltage >
+          Config::DacOutputRangeVolts + FitBoundaryToleranceVolts) {
+    return NAN;
   }
-
-  float voltage = NAN;
-  return interpolate(mph, voltage, speeds[0],
-                     speeds[DacCalibration::SpeedVoltageDataCount - 1],
-                     speeds, voltages, DacCalibration::SpeedVoltageDataCount)
-             ? voltage
-             : NAN;
+  if (fittedVoltage < 0.0) return 0.0f;
+  if (fittedVoltage > Config::DacOutputRangeVolts) {
+    return Config::DacOutputRangeVolts;
+  }
+  return static_cast<float>(fittedVoltage);
 }
 
 void initializeWindTunnelControl() {
@@ -380,24 +392,20 @@ void updateWindTunnelControl() {
 }
 
 bool setWindTunnelTargetSpeed(float mph, const char **error) {
-  if (!isfinite(mph) || mph < Config::MinTunnelSpeedMph ||
-      mph > Config::MaxTunnelSpeedMph ||
-      fabsf(mph / Config::TunnelSpeedStepMph -
-            roundf(mph / Config::TunnelSpeedStepMph)) > 0.001f) {
+  if (!isfinite(mph) || mph < 0.0f) {
     if (error != nullptr) {
-      *error = "Target speed must be from 4 to 40 mph in 0.5 mph steps.";
+      *error = "Target speed must be a non-negative windspeed.";
     }
     return false;
   }
 
   const float rpm = mphToRPM(mph);
   const float voltage = mphToVoltage(mph);
-  if (!isfinite(rpm) || !isfinite(voltage)) {
+  if (!isfinite(voltage)) {
     invalidateTarget();
     if (error != nullptr) {
       *error =
-          "Target speed is outside the supplied measured data range; "
-          "additional calibration is required.";
+          "The regression voltage for this windspeed is outside the DAC's 0-10 V output range.";
     }
     return false;
   }
@@ -420,23 +428,19 @@ bool setWindTunnelTargetSpeed(float mph, const char **error) {
 }
 
 bool updateWindTunnelTargetSpeedDuringTest(float mph, const char **error) {
-  if (!isfinite(mph) || mph < Config::MinTunnelSpeedMph ||
-      mph > Config::MaxTunnelSpeedMph ||
-      fabsf(mph / Config::TunnelSpeedStepMph -
-            roundf(mph / Config::TunnelSpeedStepMph)) > 0.001f) {
+  if (!isfinite(mph) || mph < 0.0f) {
     if (error != nullptr) {
-      *error = "Target speed must be from 4 to 40 mph in 0.5 mph steps.";
+      *error = "Target speed must be a non-negative windspeed.";
     }
     return false;
   }
 
   const float rpm = mphToRPM(mph);
   const float voltage = mphToVoltage(mph);
-  if (!isfinite(rpm) || !isfinite(voltage)) {
+  if (!isfinite(voltage)) {
     if (error != nullptr) {
       *error =
-          "Target speed is outside the supplied measured data range; "
-          "additional calibration is required.";
+          "The regression voltage for this windspeed is outside the DAC's 0-10 V output range.";
     }
     return false;
   }
@@ -473,6 +477,17 @@ bool updateWindTunnelTargetSpeedDuringTest(float mph, const char **error) {
 }
 
 bool startWindTunnelControl(const char **error) {
+  if (!Config::TunnelHardwareControlEnabled ||
+      !Config::TunnelSafetyPrerequisitesVerified ||
+      !Config::TunnelSafeStopVerified) {
+    if (error != nullptr) {
+      *error =
+          "Physical tunnel control is locked until hardware and safe-stop "
+          "requirements are verified in Config.h.";
+    }
+    return false;
+  }
+
   portENTER_CRITICAL(&controlMux);
   if (controlStatus.benchTestActive) {
     portEXIT_CRITICAL(&controlMux);

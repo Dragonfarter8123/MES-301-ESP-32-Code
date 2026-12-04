@@ -130,7 +130,7 @@
             <span>Test object</span><span class="value" id="overviewObject">—</span>
             <span>Force units</span>
             <span class="value">
-              <select id="overviewUnits" aria-label="Overview force units" onchange="updateOverviewUnits()">
+              <select id="overviewUnits" aria-label="Overview force units" onchange="synchronizeForceDisplayUnits('overviewUnits')">
                 <option value="N">Newtons (N)</option>
                 <option value="g">Grams-force (gf)</option>
                 <option value="lbf">Pounds-force (lbf)</option>
@@ -173,13 +173,12 @@
               <div class="raw">Steady-state value: <span id="dragSteady">—</span></div>
             </div>
           </div>
-          <h3>Input Voltage</h3>
-          <div class="muted">Inferred amplifier input voltage (mV) · Horizontal axis: sample sequence</div>
+          <h3>Force</h3>
           <div class="message" id="adcSaturationNotice" role="status" hidden>ADC is at its measurement limit; verify analog signal range and hardware wiring.</div>
-          <div class="chart-wrap"><canvas id="chart" aria-label="Lift and drag inferred amplifier input voltage in millivolts over time"></canvas></div>
+          <div class="chart-wrap"><canvas id="chart" aria-label="Lift and drag force over time"></canvas></div>
           <div class="legend">
-            <span id="liftLegend">Lift inferred input</span>
-            <span class="drag" id="dragLegend">Drag inferred input</span>
+            <span id="liftLegend">Lift force</span>
+            <span class="drag" id="dragLegend">Drag force</span>
           </div>
           <div class="setpoint">
             <strong>Current windspeed:</strong>
@@ -222,21 +221,21 @@
             </div>
             <div>
               <label for="units">Force display units</label>
-              <select id="units" onchange="updateSteadyStateToleranceUnit()"><option value="N">Newtons (N)</option><option value="lbf">Pounds-force (lbf)</option><option value="g">Grams-force (g)</option></select>
+              <select id="units" onchange="synchronizeForceDisplayUnits('units')"><option value="N">Newtons (N)</option><option value="lbf">Pounds-force (lbf)</option><option value="g">Grams-force (g)</option></select>
             </div>
           </div>
           <div class="form-grid" style="margin-top: 14px">
             <div>
               <label for="startSpeed">Starting windspeed (mph)</label>
-              <input id="startSpeed" type="number" min="4" max="40" value="21" step="0.5" required>
+              <input id="startSpeed" type="number" min="0" value="21" step="any" required>
             </div>
             <div>
               <label for="endSpeed">Ending windspeed (mph)</label>
-              <input id="endSpeed" type="number" min="20" max="40" value="36" step="0.5" required>
+              <input id="endSpeed" type="number" min="0" value="36" step="any" required>
             </div>
             <div>
               <label for="speedIncrement">Windspeed increment (mph)</label>
-              <input id="speedIncrement" type="number" min="0.5" max="20" value="5" step="0.5" required>
+              <input id="speedIncrement" type="number" min="0.001" value="5" step="any" required>
             </div>
           </div>
           <details class="setup-details" id="advancedSettings">
@@ -302,24 +301,20 @@
             <div class="measure">
               <h3>Lift · calibrated force</h3>
               <div class="force" id="realtimeLiftForce">—</div>
-              <div class="raw">Trailing 5-second moving average</div>
             </div>
             <div class="measure">
               <h3>Drag · calibrated force</h3>
               <div class="force" id="realtimeDragForce">—</div>
-              <div class="raw">Trailing 5-second moving average</div>
             </div>
           </div>
           <div class="measurements" id="realtimeAmplifierInputs" aria-label="Inferred amplifier input voltages" hidden>
             <div class="measure">
               <h3>Lift · inferred amplifier input</h3>
               <div class="force" id="realtimeLiftAmplifierInput">—</div>
-              <div class="raw">Trailing 5-second average · inferred from ADS1115 output using the linear amplifier calibration</div>
             </div>
             <div class="measure">
               <h3>Drag · inferred amplifier input</h3>
               <div class="force" id="realtimeDragAmplifierInput">—</div>
-              <div class="raw">Trailing 5-second average · inferred from ADS1115 output using the linear amplifier calibration</div>
             </div>
           </div>
           <div class="measurements">
@@ -1141,9 +1136,8 @@
         hasUndownloadedTest = true;
         connectMeasurementSocket();
         showPage('measurements');
-        $('steadyStateTestStatus').textContent = result.controlMode === 'hardware'
-          ? 'Test started; hardware output is commanded but not measured.'
-          : 'Test started in simulation; the fan is not being commanded.';
+        $('steadyStateTestStatus').textContent =
+          'Test started; the calibrated DAC command is active. Physical output voltage is not measured.';
       } catch (error) {
         if (error.message.includes('Amplifier calibration is required')) {
           showAmplifierCalibrationRequired(error.message);
@@ -1320,6 +1314,28 @@
       return `${force.toFixed(3)} N`;
     }
 
+    function forceFromNewtons(value, unit) {
+      if (unit === 'lbf') return value * 0.224809;
+      if (unit === 'g') return value * 101.9716;
+      return value;
+    }
+
+    function forceUnitLabel(unit) {
+      if (unit === 'lbf') return 'lbf';
+      if (unit === 'g') return 'gf';
+      return 'N';
+    }
+
+    function synchronizeForceDisplayUnits(sourceId) {
+      const selectedUnit = $(sourceId).value;
+      $(sourceId === 'overviewUnits' ? 'units' : 'overviewUnits').value =
+        selectedUnit;
+      updateSteadyStateToleranceUnit();
+      updateOverviewUnits();
+      drawChart();
+      renderRealtimeCalibratedForce();
+    }
+
     function updateOverviewUnits() {
       if (!latestTestMeasurement) return;
       const unit = $('overviewUnits').value;
@@ -1400,11 +1416,11 @@
       const liftIsValid = Number.isFinite(liftForceNewtons);
       const dragIsValid = Number.isFinite(dragForceNewtons);
       $('realtimeLiftForce').textContent = liftIsValid
-        ? `${(liftForceNewtons * 101.9716).toFixed(3)} gf`
-        : 'NaN gf';
+        ? displayForce(liftForceNewtons, $('overviewUnits').value)
+        : 'Unavailable';
       $('realtimeDragForce').textContent = dragIsValid
-        ? `${(dragForceNewtons * 101.9716).toFixed(3)} gf`
-        : 'NaN gf';
+        ? displayForce(dragForceNewtons, $('overviewUnits').value)
+        : 'Unavailable';
       if (liftIsValid && dragIsValid) {
         $('realtimeCalibrationStatus').textContent =
           `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration.`;
@@ -1549,14 +1565,15 @@
         : 'Live calibrated force';
       updateOverviewUnits();
       lastSequence = data.sampleSequence;
-      if (Number.isFinite(liftAmplifierInput) &&
-          Number.isFinite(dragAmplifierInput)) {
-        samples.push({
-          lift: liftAmplifierInput * 1000,
-          drag: dragAmplifierInput * 1000
-        });
-        if (samples.length > 120) samples.shift();
-      }
+      samples.push({
+        lift: data.lift === null || data.lift === undefined
+          ? NaN
+          : Number(data.lift),
+        drag: data.drag === null || data.drag === undefined
+          ? NaN
+          : Number(data.drag)
+      });
+      if (samples.length > 120) samples.shift();
       $('sampleCount').textContent = String(samples.length);
       if (redraw) drawChart();
     }
@@ -2103,30 +2120,11 @@
           'Enter at least two complete calibration entries.';
         return;
       }
-      if (points[0].weightGrams > 0 ||
-          points[points.length - 1].weightGrams < 0) {
+      const weights = points.map(point => point.weightGrams);
+      if (Math.min(...weights) > 0 || Math.max(...weights) < 0) {
         $('calibrationMessage').textContent =
-          'Calibration entries must include a zero weight.';
+          'Calibration weights must span zero.';
         return;
-      }
-      for (let index = 1; index < points.length; index++) {
-        if (points[index].weightGrams <= points[index - 1].weightGrams) {
-          $('calibrationMessage').textContent =
-            'Known weights must increase from one entry to the next.';
-          return;
-        }
-      }
-      for (const key of ['liftVolts', 'dragVolts']) {
-        const increasing = points[1][key] > points[0][key];
-        if (points[1][key] === points[0][key] ||
-            points.some((point, index) => index > 0 &&
-              (increasing
-                ? point[key] <= points[index - 1][key]
-                : point[key] >= points[index - 1][key]))) {
-          $('calibrationMessage').textContent =
-            'Lift and drag voltages must each change strictly in one direction across entries.';
-          return;
-        }
       }
       try {
         const result = await requestJson(API.calibration, {
@@ -2195,12 +2193,20 @@
       if (!file) return;
       try {
         const data = JSON.parse(await file.text());
-        if (data.schemaVersion !== 1 || !Array.isArray(data.teams) ||
-            !data.amplifierCalibration) {
+        const hasTeams = Array.isArray(data.teams);
+        const hasAmplifier = data.amplifierCalibration !== null &&
+          typeof data.amplifierCalibration === 'object' &&
+          !Array.isArray(data.amplifierCalibration);
+        const validSchemaVersion = data.schemaVersion === undefined ||
+          data.schemaVersion === null || data.schemaVersion === 1;
+        if (!validSchemaVersion ||
+            (data.teams != null && !hasTeams) ||
+            (data.amplifierCalibration != null && !hasAmplifier) ||
+            (!hasTeams && !hasAmplifier)) {
           throw new Error('This is not a supported calibration backup file.');
         }
         if (!window.confirm(
-          `Load calibration data from "${file.name}"? Matching team names will be overwritten; teams not in the file will be kept.`
+          `Load calibration data from "${file.name}"? Matching team names will be overwritten; teams not in the file will be kept. Missing calibration data will be left blank.`
         )) return;
         const result = await requestJson(API.calibrationData, {
           method: 'POST',
@@ -2211,7 +2217,7 @@
         await refreshCalibration();
         await refreshAmplifierCalibration();
         $('calibrationMessage').textContent =
-          `Imported ${result.importedTeamCount} teams. Existing teams not listed in the file were preserved.`;
+          `Imported ${result.importedTeamCount} teams. Existing teams not listed in the file were preserved; missing calibration data was left blank.`;
       } catch (error) {
         $('calibrationMessage').textContent =
           `Could not load calibration backup: ${error.message}`;
@@ -2311,7 +2317,7 @@
       if (samples.length < 2) {
         context.textAlign = 'center';
         context.fillText(
-          running ? 'Waiting for samples' : 'No completed results',
+          running ? 'Waiting for force samples' : 'No force results',
           pad.left + plotWidth / 2,
           pad.top + plotHeight / 2
         );
@@ -2325,8 +2331,22 @@
         context.fillText('Select lift or drag to show its trace', pad.left + plotWidth / 2, pad.top + plotHeight / 2);
         return;
       }
-      let minimum = Math.min(...samples.flatMap(sample => visibleChannels.map(key => sample[key])));
-      let maximum = Math.max(...samples.flatMap(sample => visibleChannels.map(key => sample[key])));
+      const selectedUnit = $('overviewUnits').value;
+      const values = samples.flatMap(sample => visibleChannels
+        .map(key => sample[key])
+        .filter(Number.isFinite)
+        .map(value => forceFromNewtons(value, selectedUnit)));
+      if (values.length < 2) {
+        context.textAlign = 'center';
+        context.fillText(
+          running ? 'Waiting for calibrated force samples' : 'No calibrated force results',
+          pad.left + plotWidth / 2,
+          pad.top + plotHeight / 2
+        );
+        return;
+      }
+      let minimum = Math.min(...values);
+      let maximum = Math.max(...values);
       if (minimum === maximum) { minimum -= 1; maximum += 1; }
       const margin = (maximum - minimum) * 0.1;
       minimum -= margin; maximum += margin;
@@ -2342,9 +2362,17 @@
         context.strokeStyle = color;
         context.lineWidth = 2.5;
         context.beginPath();
+        let drawing = false;
         samples.forEach((sample, index) => {
-          if (index === 0) context.moveTo(x(index), y(sample[key]));
-          else context.lineTo(x(index), y(sample[key]));
+          const value = Number(sample[key]);
+          if (!Number.isFinite(value)) {
+            drawing = false;
+            return;
+          }
+          const pointY = y(forceFromNewtons(value, selectedUnit));
+          if (!drawing) context.moveTo(x(index), pointY);
+          else context.lineTo(x(index), pointY);
+          drawing = true;
         });
         context.stroke();
       });
@@ -2352,7 +2380,7 @@
       context.translate(12, pad.top + plotHeight / 2);
       context.rotate(-Math.PI / 2);
       context.textAlign = 'center';
-      context.fillText('Inferred input (mV)', 0, 0);
+      context.fillText(`Force (${forceUnitLabel(selectedUnit)})`, 0, 0);
       context.restore();
       context.textAlign = 'center';
       context.fillText('Sample sequence', pad.left + plotWidth / 2, height - 5);

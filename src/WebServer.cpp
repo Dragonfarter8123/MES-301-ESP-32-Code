@@ -45,6 +45,11 @@ struct CalibrationPoint {
   float dragVolts;
 };
 
+struct CalibrationLine {
+  double slope = 0.0;
+  double intercept = 0.0;
+};
+
 struct TeamRecord {
   String name;
   std::vector<CalibrationPoint> calibration4424;
@@ -334,31 +339,58 @@ bool validCalibrationMode(const String &mode) {
   return mode == "standard" || mode == "cascaded";
 }
 
+bool fitCalibrationLine(const std::vector<CalibrationPoint> &points, bool lift,
+                        CalibrationLine &line) {
+  if (points.size() < 2) return false;
+
+  double meanWeight = 0.0;
+  double meanVoltage = 0.0;
+  for (const CalibrationPoint &point : points) {
+    const double voltage = lift ? point.liftVolts : point.dragVolts;
+    if (!isfinite(point.weightGrams) || !isfinite(voltage)) return false;
+    meanWeight += point.weightGrams;
+    meanVoltage += voltage;
+  }
+  meanWeight /= points.size();
+  meanVoltage /= points.size();
+
+  double weightVariance = 0.0;
+  double weightVoltageCovariance = 0.0;
+  for (const CalibrationPoint &point : points) {
+    const double weightDelta = point.weightGrams - meanWeight;
+    const double voltage = lift ? point.liftVolts : point.dragVolts;
+    weightVariance += weightDelta * weightDelta;
+    weightVoltageCovariance +=
+        weightDelta * (voltage - meanVoltage);
+  }
+  if (!isfinite(weightVariance) || weightVariance < 1e-12) return false;
+
+  line.slope = weightVoltageCovariance / weightVariance;
+  line.intercept = meanVoltage - line.slope * meanWeight;
+  return isfinite(line.slope) && fabs(line.slope) > 1e-12 &&
+         isfinite(line.intercept);
+}
+
 bool validCalibration(const std::vector<CalibrationPoint> &points) {
-  if (points.size() < 2 || points.size() > MaxCalibrationPoints ||
-      points.front().weightGrams > 0.0f ||
-      points.back().weightGrams < 0.0f) {
+  if (points.size() < 2 || points.size() > MaxCalibrationPoints) {
     return false;
   }
-  bool liftIncreasing = points[1].liftVolts > points[0].liftVolts;
-  bool dragIncreasing = points[1].dragVolts > points[0].dragVolts;
-  for (size_t i = 0; i < points.size(); ++i) {
-    const CalibrationPoint &point = points[i];
+  float minimumWeight = INFINITY;
+  float maximumWeight = -INFINITY;
+  for (const CalibrationPoint &point : points) {
     if (!isfinite(point.weightGrams) || !isfinite(point.liftVolts) ||
         !isfinite(point.dragVolts) || fabsf(point.liftVolts) > 10.0f ||
         fabsf(point.dragVolts) > 10.0f) {
       return false;
     }
-    if (i > 0 &&
-        (point.weightGrams <= points[i - 1].weightGrams ||
-         (liftIncreasing ? point.liftVolts <= points[i - 1].liftVolts
-                         : point.liftVolts >= points[i - 1].liftVolts) ||
-         (dragIncreasing ? point.dragVolts <= points[i - 1].dragVolts
-                         : point.dragVolts >= points[i - 1].dragVolts))) {
-      return false;
-    }
+    minimumWeight = fminf(minimumWeight, point.weightGrams);
+    maximumWeight = fmaxf(maximumWeight, point.weightGrams);
   }
-  return true;
+  CalibrationLine liftLine;
+  CalibrationLine dragLine;
+  return minimumWeight <= 0.0f && maximumWeight >= 0.0f &&
+         fitCalibrationLine(points, true, liftLine) &&
+         fitCalibrationLine(points, false, dragLine);
 }
 
 bool validAmplifierCalibration(const AmplifierCalibration::Point *points,
@@ -610,14 +642,15 @@ void loadAmplifierCalibration() {
     dragPoints.push_back({item["inputVolts"] | NAN,
                           item["adcOutputVolts"] | NAN});
   }
-  const bool emptyCalibration =
-      liftPoints.empty() && dragPoints.empty();
-  const bool completeCalibration =
-      liftPoints.size() == AmplifierCalibration::DacCalibrationPointCount &&
-      dragPoints.size() == AmplifierCalibration::DacCalibrationPointCount &&
-      validAmplifierCalibration(liftPoints.data(), liftPoints.size()) &&
-      validAmplifierCalibration(dragPoints.data(), dragPoints.size());
-  if ((!emptyCalibration && !completeCalibration) ||
+  const bool validLiftCalibration =
+      liftPoints.empty() ||
+      (liftPoints.size() == AmplifierCalibration::DacCalibrationPointCount &&
+       validAmplifierCalibration(liftPoints.data(), liftPoints.size()));
+  const bool validDragCalibration =
+      dragPoints.empty() ||
+      (dragPoints.size() == AmplifierCalibration::DacCalibrationPointCount &&
+       validAmplifierCalibration(dragPoints.data(), dragPoints.size()));
+  if (!validLiftCalibration || !validDragCalibration ||
       !isfinite(inputOffsetVolts) || fabsf(inputOffsetVolts) > 10.0f) {
     Serial.println("ERROR: Saved amplifier calibration points failed validation.");
     return;
@@ -632,131 +665,6 @@ struct CalibrationPolynomial {
   double center = 0.0;
   double scale = 1.0;
 };
-
-double calibrationX(const CalibrationPoint &point, bool lift,
-                    bool voltageToWeight) {
-  return voltageToWeight ? (lift ? point.liftVolts : point.dragVolts)
-                         : point.weightGrams;
-}
-
-double calibrationY(const CalibrationPoint &point, bool lift,
-                    bool voltageToWeight) {
-  return voltageToWeight ? point.weightGrams
-                         : (lift ? point.liftVolts : point.dragVolts);
-}
-
-bool solveCalibrationPolynomial(const std::vector<CalibrationPoint> &points,
-                                bool lift, bool voltageToWeight,
-                                uint8_t degree,
-                                CalibrationPolynomial &polynomial) {
-  double minimumX = calibrationX(points.front(), lift, voltageToWeight);
-  double maximumX = minimumX;
-  for (const CalibrationPoint &point : points) {
-    const double x = calibrationX(point, lift, voltageToWeight);
-    minimumX = min(minimumX, x);
-    maximumX = max(maximumX, x);
-  }
-  if (maximumX <= minimumX) return false;
-  polynomial.center = (minimumX + maximumX) * 0.5;
-  polynomial.scale = (maximumX - minimumX) * 0.5;
-  polynomial.coefficients[0] = 0.0;
-  polynomial.coefficients[1] = 0.0;
-  polynomial.coefficients[2] = 0.0;
-
-  double sums[5] = {};
-  double weightedSums[3] = {};
-  for (const CalibrationPoint &point : points) {
-    const double x =
-        (calibrationX(point, lift, voltageToWeight) - polynomial.center) /
-        polynomial.scale;
-    const double y = calibrationY(point, lift, voltageToWeight);
-    double power = 1.0;
-    for (uint8_t exponent = 0; exponent <= degree * 2; ++exponent) {
-      sums[exponent] += power;
-      if (exponent <= degree) weightedSums[exponent] += y * power;
-      power *= x;
-    }
-  }
-
-  double matrix[3][4] = {};
-  for (uint8_t row = 0; row <= degree; ++row) {
-    for (uint8_t column = 0; column <= degree; ++column) {
-      matrix[row][column] = sums[row + column];
-    }
-    matrix[row][degree + 1] = weightedSums[row];
-  }
-  for (uint8_t column = 0; column <= degree; ++column) {
-    uint8_t pivot = column;
-    for (uint8_t row = column + 1; row <= degree; ++row) {
-      if (fabs(matrix[row][column]) > fabs(matrix[pivot][column])) {
-        pivot = row;
-      }
-    }
-    if (fabs(matrix[pivot][column]) < 1e-12) return false;
-    if (pivot != column) {
-      for (uint8_t entry = column; entry <= degree + 1; ++entry) {
-        const double value = matrix[column][entry];
-        matrix[column][entry] = matrix[pivot][entry];
-        matrix[pivot][entry] = value;
-      }
-    }
-    const double divisor = matrix[column][column];
-    for (uint8_t entry = column; entry <= degree + 1; ++entry) {
-      matrix[column][entry] /= divisor;
-    }
-    for (uint8_t row = 0; row <= degree; ++row) {
-      if (row == column) continue;
-      const double factor = matrix[row][column];
-      for (uint8_t entry = column; entry <= degree + 1; ++entry) {
-        matrix[row][entry] -= factor * matrix[column][entry];
-      }
-    }
-  }
-  for (uint8_t coefficient = 0; coefficient <= degree; ++coefficient) {
-    polynomial.coefficients[coefficient] =
-        matrix[coefficient][degree + 1];
-  }
-  return true;
-}
-
-double evaluateCalibrationPolynomial(const CalibrationPolynomial &polynomial,
-                                     double x) {
-  const double normalized = (x - polynomial.center) / polynomial.scale;
-  return polynomial.coefficients[0] +
-         normalized * (polynomial.coefficients[1] +
-                       normalized * polynomial.coefficients[2]);
-}
-
-bool fitCalibrationPolynomial(const std::vector<CalibrationPoint> &points,
-                              bool lift, bool voltageToWeight,
-                              CalibrationPolynomial &polynomial) {
-  const double xDirection =
-      calibrationX(points.back(), lift, voltageToWeight) -
-      calibrationX(points.front(), lift, voltageToWeight);
-  const double yDirection =
-      calibrationY(points.back(), lift, voltageToWeight) -
-      calibrationY(points.front(), lift, voltageToWeight);
-  const double expectedDirection = xDirection * yDirection > 0.0 ? 1.0 : -1.0;
-  const uint8_t firstDegree = points.size() >= 3 ? 2 : 1;
-  for (int degree = firstDegree; degree >= 1; --degree) {
-    if (!solveCalibrationPolynomial(points, lift, voltageToWeight,
-                                    static_cast<uint8_t>(degree),
-                                    polynomial)) {
-      continue;
-    }
-    const double derivativeAtMinimum =
-        polynomial.coefficients[1] -
-        2.0 * polynomial.coefficients[2];
-    const double derivativeAtMaximum =
-        polynomial.coefficients[1] +
-        2.0 * polynomial.coefficients[2];
-    if (expectedDirection * derivativeAtMinimum > 1e-9 &&
-        expectedDirection * derivativeAtMaximum > 1e-9) {
-      return true;
-    }
-  }
-  return false;
-}
 
 bool fitAmplifierLine(const AmplifierCalibration::Point *points,
                       size_t count, CalibrationPolynomial &polynomial) {
@@ -825,19 +733,11 @@ bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
 float calibratedForceFromVoltage(
     const std::vector<CalibrationPoint> &points, float voltage, bool lift) {
   if (!isfinite(voltage) || !validCalibration(points)) return NAN;
-  CalibrationPolynomial weightFromVoltage;
-  CalibrationPolynomial voltageFromWeight;
-  if (!fitCalibrationPolynomial(points, lift, true, weightFromVoltage) ||
-      !fitCalibrationPolynomial(points, lift, false, voltageFromWeight)) {
-    return NAN;
-  }
-  const double zeroVoltage =
-      evaluateCalibrationPolynomial(voltageFromWeight, 0.0);
-  const double grams = evaluateCalibrationPolynomial(weightFromVoltage, voltage);
-  const double zeroGrams =
-      evaluateCalibrationPolynomial(weightFromVoltage, zeroVoltage);
-  if (!isfinite(grams) || !isfinite(zeroGrams)) return NAN;
-  return static_cast<float>((grams - zeroGrams) * 0.00980665);
+  CalibrationLine line;
+  if (!fitCalibrationLine(points, lift, line)) return NAN;
+  const double grams = (voltage - line.intercept) / line.slope;
+  if (!isfinite(grams)) return NAN;
+  return static_cast<float>(grams * 0.00980665);
 }
 
 float calibratedForceNewtons(const TeamRecord *team, const String &object,
@@ -985,8 +885,16 @@ void addTunnelStatus(JsonDocument &response) {
   response["targetSpeedMph"] = status.targetSpeedMph;
   response["calibratedSpeedMph"] = status.targetSpeedMph;
   if (status.calculationAvailable) {
-    response["estimatedFanRPM"] = status.estimatedFanRpm;
-    response["calculatedVoltage"] = status.calculatedVoltage;
+    if (isfinite(status.estimatedFanRpm)) {
+      response["estimatedFanRPM"] = status.estimatedFanRpm;
+    } else {
+      response["estimatedFanRPM"] = nullptr;
+    }
+    if (isfinite(status.calculatedVoltage)) {
+      response["calculatedVoltage"] = status.calculatedVoltage;
+    } else {
+      response["calculatedVoltage"] = nullptr;
+    }
   } else {
     response["estimatedFanRPM"] = nullptr;
     response["calculatedVoltage"] = nullptr;
@@ -1008,18 +916,17 @@ void addTunnelStatus(JsonDocument &response) {
   response["stabilizationTimerComplete"] =
       status.stabilizationTimerComplete;
   response["steadyStateVerified"] = status.steadyStateVerified;
-  if (status.benchTestActive) {
-    response["controlMode"] = "bench-test";
-  } else if (Config::TunnelHardwareControlEnabled &&
-             Config::TunnelSafetyPrerequisitesVerified &&
-             Config::TunnelSafeStopVerified) {
-    response["controlMode"] = "hardware";
-  } else {
-    response["controlMode"] = "simulation";
-  }
+  response["physicalControlReady"] =
+      Config::TunnelHardwareControlEnabled &&
+      Config::TunnelSafetyPrerequisitesVerified &&
+      Config::TunnelSafeStopVerified;
   response["message"] = status.outputEnabled
                             ? "DAC command issued; physical output voltage has not been measured."
-                            : "No physical wind-tunnel command is active; windspeed is shown as the calibrated estimate.";
+                            : (Config::TunnelHardwareControlEnabled &&
+                                       Config::TunnelSafetyPrerequisitesVerified &&
+                                       Config::TunnelSafeStopVerified
+                                   ? "No DAC command is active; windspeed is a calibrated estimate."
+                                   : "Physical wind-tunnel testing is locked until hardware safety prerequisites are verified.");
 }
 
 bool validStartSettings(JsonDocument &document, TestSettings &result) {
@@ -1039,16 +946,9 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
   const float sampleRateInput = document["sampleRate"] | 0.0f;
   if (team[0] == '\0' || strlen(team) > MaxTeamNameLength ||
       !isfinite(startSpeed) || !isfinite(endSpeed) ||
-      !isfinite(speedIncrement) || startSpeed < Config::MinTunnelSpeedMph ||
-      startSpeed > Config::MaxTunnelSpeedMph ||
-      endSpeed < Config::MinTunnelEndSpeedMph ||
-      endSpeed > Config::MaxTunnelSpeedMph || speedIncrement <= 0.0f ||
-      fabsf(startSpeed / Config::TunnelSpeedStepMph -
-            roundf(startSpeed / Config::TunnelSpeedStepMph)) > 0.001f ||
-      fabsf(endSpeed / Config::TunnelSpeedStepMph -
-            roundf(endSpeed / Config::TunnelSpeedStepMph)) > 0.001f ||
-      fabsf(speedIncrement / Config::TunnelSpeedStepMph -
-            roundf(speedIncrement / Config::TunnelSpeedStepMph)) > 0.001f) {
+      !isfinite(speedIncrement) || startSpeed < 0.0f || endSpeed < 0.0f ||
+      speedIncrement <= 0.0f || !isfinite(mphToVoltage(startSpeed)) ||
+      !isfinite(mphToVoltage(endSpeed))) {
     return false;
   }
   const float span = fabsf(endSpeed - startSpeed);
@@ -1151,6 +1051,15 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
     sendError(
         request, 409,
         "Amplifier calibration is required before starting a test. Enable Internal Testing and complete the amplifier calibration sweep.");
+    return;
+  }
+  if (!Config::TunnelHardwareControlEnabled ||
+      !Config::TunnelSafetyPrerequisitesVerified ||
+      !Config::TunnelSafeStopVerified) {
+    unlockState();
+    sendError(
+        request, 503,
+        "Real wind-tunnel testing is locked until hardware control and safe-stop prerequisites are verified in Config.h.");
     return;
   }
 
@@ -1795,7 +1704,7 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
   }
   if (!validCalibration(points)) {
     sendError(request, 400,
-              "Weights must increase and bracket zero; voltages must be finite and monotonic");
+              "Calibration weights must bracket zero, voltages must be within range, and each channel must vary.");
     return;
   }
 
@@ -2027,9 +1936,15 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
               "Calibration backup must contain valid JSON.");
     return;
   }
-  if ((document["schemaVersion"] | 0) != 1 ||
-      !document["teams"].is<JsonArray>() ||
-      !document["amplifierCalibration"].is<JsonObject>()) {
+  const JsonVariantConst schemaVersion = document["schemaVersion"];
+  const bool hasTeams = document["teams"].is<JsonArray>();
+  const bool hasAmplifier =
+      document["amplifierCalibration"].is<JsonObject>();
+  if ((!schemaVersion.isNull() &&
+       (!schemaVersion.is<int>() || schemaVersion.as<int>() != 1)) ||
+      (!document["teams"].isNull() && !hasTeams) ||
+      (!document["amplifierCalibration"].isNull() && !hasAmplifier) ||
+      (!hasTeams && !hasAmplifier)) {
     sendError(request, 400,
               "Unsupported or incomplete calibration backup.");
     return;
@@ -2046,10 +1961,9 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
   for (JsonObjectConst item : importedTeamArray) {
     String name = item["name"] | "";
     name.trim();
-    if (name.isEmpty() || name.length() > MaxTeamNameLength ||
-        !item["calibrations"].is<JsonArray>()) {
+    if (name.isEmpty() || name.length() > MaxTeamNameLength) {
       sendError(request, 400,
-                "Each team must have a valid name and both object calibrations.");
+                "Each imported team must have a valid name.");
       return;
     }
     for (size_t i = 0; i < name.length(); ++i) {
@@ -2068,74 +1982,107 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
 
     TeamRecord team;
     team.name = name;
-    JsonArrayConst calibrations =
-        item["calibrations"].as<JsonArrayConst>();
-    if (calibrations.size() != 2) {
-      sendError(request, 400,
-                "Each team must include exactly two object calibrations.");
-      return;
-    }
-    bool has4424 = false;
-    bool has6412 = false;
-    for (JsonObjectConst calibration : calibrations) {
-      const String object = calibration["object"] | "";
-      if (!validCalibrationObject(object)) {
+    const JsonVariantConst calibrationsValue = item["calibrations"];
+    const JsonVariantConst legacyCalibrationValue = item["calibration"];
+    if (!calibrationsValue.isNull()) {
+      if (!calibrationsValue.is<JsonArray>()) {
         sendError(request, 400,
-                  "Backup contains an unsupported test object.");
+                  "Team object calibrations must be an array.");
         return;
       }
-      if ((object == "NACA 4424" && has4424) ||
-          (object == "NACA 6412" && has6412)) {
+      const JsonArrayConst calibrations =
+          calibrationsValue.as<JsonArrayConst>();
+      if (calibrations.size() > 2) {
         sendError(request, 400,
-                  "A team contains duplicate object calibrations.");
+                  "A team may include at most two object calibrations.");
         return;
       }
-      has4424 = has4424 || object == "NACA 4424";
-      has6412 = has6412 || object == "NACA 6412";
-      const String mode = calibration["mode"] | "standard";
-      if (!validCalibrationMode(mode) ||
-          !calibration["points"].is<JsonArray>()) {
+      bool has4424 = false;
+      bool has6412 = false;
+      for (JsonObjectConst calibration : calibrations) {
+        const String object = calibration["object"] | "";
+        if (!validCalibrationObject(object)) {
+          sendError(request, 400,
+                    "Backup contains an unsupported test object.");
+          return;
+        }
+        if ((object == "NACA 4424" && has4424) ||
+            (object == "NACA 6412" && has6412)) {
+          sendError(request, 400,
+                    "A team contains duplicate object calibrations.");
+          return;
+        }
+        has4424 = has4424 || object == "NACA 4424";
+        has6412 = has6412 || object == "NACA 6412";
+        const String mode = calibration["mode"] | "standard";
+        const JsonVariantConst pointsValue = calibration["points"];
+        if (!validCalibrationMode(mode) ||
+            (!pointsValue.isNull() && !pointsValue.is<JsonArray>())) {
+          sendError(request, 400,
+                    "Object calibration mode or points are invalid.");
+          return;
+        }
+        std::vector<CalibrationPoint> *points =
+            calibrationForObject(team, object);
+        setCalibrationModeForObject(team, object, mode);
+        if (pointsValue.is<JsonArray>()) {
+          const JsonArrayConst entries = pointsValue.as<JsonArrayConst>();
+          if (entries.size() > MaxCalibrationPoints) {
+            sendError(request, 400,
+                      "An object calibration exceeds 51 points.");
+            return;
+          }
+          for (JsonObjectConst entry : entries) {
+            points->push_back({entry["weightGrams"] | NAN,
+                               entry["liftVolts"] | NAN,
+                               entry["dragVolts"] | NAN});
+          }
+        }
+        if (!points->empty() && !validCalibration(*points)) {
+          sendError(request, 400,
+                    "An object calibration cannot produce a linear fit.");
+          return;
+        }
+      }
+    } else if (!legacyCalibrationValue.isNull()) {
+      if (!legacyCalibrationValue.is<JsonArray>()) {
         sendError(request, 400,
-                  "Object calibration mode or points are invalid.");
+                  "Legacy team calibration must be an array.");
         return;
       }
-      JsonArrayConst entries = calibration["points"].as<JsonArrayConst>();
+      const JsonArrayConst entries =
+          legacyCalibrationValue.as<JsonArrayConst>();
       if (entries.size() > MaxCalibrationPoints) {
         sendError(request, 400,
-                  "An object calibration exceeds 51 points.");
+                  "A legacy object calibration exceeds 51 points.");
         return;
       }
-      std::vector<CalibrationPoint> *points =
-          calibrationForObject(team, object);
-      setCalibrationModeForObject(team, object, mode);
       for (JsonObjectConst entry : entries) {
-        points->push_back({entry["weightGrams"] | NAN,
-                           entry["liftVolts"] | NAN,
-                           entry["dragVolts"] | NAN});
+        team.calibration4424.push_back({entry["weightGrams"] | NAN,
+                                        entry["liftVolts"] | NAN,
+                                        entry["dragVolts"] | NAN});
       }
-      if (!points->empty() && !validCalibration(*points)) {
+      if (!team.calibration4424.empty() &&
+          !validCalibration(team.calibration4424)) {
         sendError(request, 400,
-                  "An object calibration contains invalid or non-monotonic points.");
+                  "Legacy object calibration cannot produce a linear fit.");
         return;
       }
-    }
-    if (!has4424 || !has6412) {
-      sendError(request, 400,
-                "Each team must include both supported test objects.");
-      return;
     }
     importedTeams.push_back(team);
   }
 
   JsonObjectConst amplifier = document["amplifierCalibration"];
-  if (!amplifier["lift"].is<JsonArray>() ||
-      !amplifier["drag"].is<JsonArray>()) {
+  const JsonVariantConst liftValue = amplifier["lift"];
+  const JsonVariantConst dragValue = amplifier["drag"];
+  if ((!liftValue.isNull() && !liftValue.is<JsonArray>()) ||
+      (!dragValue.isNull() && !dragValue.is<JsonArray>())) {
     sendError(request, 400,
-              "Backup must include both amplifier calibration channels.");
+              "Amplifier calibration channels must be arrays when present.");
     return;
   }
   const float offsetMillivolts =
-      amplifier["inputOffsetMillivolts"] | NAN;
+      amplifier["inputOffsetMillivolts"] | 0.0f;
   if (!isfinite(offsetMillivolts) || fabsf(offsetMillivolts) > 10000.0f) {
     sendError(request, 400,
               "Amplifier input offset must be between -10000 and 10000 mV.");
@@ -2143,28 +2090,33 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
   }
   std::vector<AmplifierCalibration::Point> importedLift;
   std::vector<AmplifierCalibration::Point> importedDrag;
-  for (JsonObjectConst item : amplifier["lift"].as<JsonArrayConst>()) {
-    importedLift.push_back({item["inputVolts"] | NAN,
-                            item["adcOutputVolts"] | NAN});
-  }
-  for (JsonObjectConst item : amplifier["drag"].as<JsonArrayConst>()) {
-    importedDrag.push_back({item["inputVolts"] | NAN,
-                            item["adcOutputVolts"] | NAN});
-  }
-  const bool emptyAmplifierCalibration =
-      importedLift.empty() && importedDrag.empty();
   CalibrationPolynomial liftFit;
   CalibrationPolynomial dragFit;
-  const bool validAmplifierCurves =
-      importedLift.size() == AmplifierCalibration::DacCalibrationPointCount &&
-      importedDrag.size() == AmplifierCalibration::DacCalibrationPointCount &&
-      validAmplifierCalibration(importedLift.data(), importedLift.size()) &&
-      validAmplifierCalibration(importedDrag.data(), importedDrag.size()) &&
-      fitAmplifierLine(importedLift.data(), importedLift.size(), liftFit) &&
-      fitAmplifierLine(importedDrag.data(), importedDrag.size(), dragFit);
-  if (!emptyAmplifierCalibration && !validAmplifierCurves) {
+  if (liftValue.is<JsonArray>()) {
+    for (JsonObjectConst item : liftValue.as<JsonArrayConst>()) {
+      importedLift.push_back({item["inputVolts"] | NAN,
+                              item["adcOutputVolts"] | NAN});
+    }
+  }
+  if (dragValue.is<JsonArray>()) {
+    for (JsonObjectConst item : dragValue.as<JsonArrayConst>()) {
+      importedDrag.push_back({item["inputVolts"] | NAN,
+                              item["adcOutputVolts"] | NAN});
+    }
+  }
+  const bool validLiftCurve =
+      importedLift.empty() ||
+      (importedLift.size() == AmplifierCalibration::DacCalibrationPointCount &&
+       validAmplifierCalibration(importedLift.data(), importedLift.size()) &&
+       fitAmplifierLine(importedLift.data(), importedLift.size(), liftFit));
+  const bool validDragCurve =
+      importedDrag.empty() ||
+      (importedDrag.size() == AmplifierCalibration::DacCalibrationPointCount &&
+       validAmplifierCalibration(importedDrag.data(), importedDrag.size()) &&
+       fitAmplifierLine(importedDrag.data(), importedDrag.size(), dragFit));
+  if (!validLiftCurve || !validDragCurve) {
     sendError(request, 400,
-              "Amplifier calibration must contain two valid 11-point curves or be empty.");
+              "Each amplifier channel must be empty or contain a valid 11-point curve.");
     return;
   }
 

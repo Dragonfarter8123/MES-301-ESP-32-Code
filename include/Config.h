@@ -37,10 +37,6 @@ constexpr float DragNewtonsPerCount = 0.0f;
 constexpr uint32_t MaxTestDurationSeconds = 3600;
 constexpr uint16_t MaxCsvSamples = 3000;
 
-constexpr float MinTunnelSpeedMph = 4.0f;
-constexpr float MinTunnelEndSpeedMph = 20.0f;
-constexpr float MaxTunnelSpeedMph = 40.0f;
-constexpr float TunnelSpeedStepMph = 0.5f;
 constexpr uint32_t TunnelStabilizationPeriodMs = 8200;
 
 constexpr float DefaultTestStartSpeedMph = 21.0f;
@@ -64,10 +60,10 @@ constexpr int DisplayI2cSclPin = I2cSclPin;
 constexpr uint8_t DisplayI2cAddress = 0x2C;
 constexpr uint32_t DisplayStartupDelayMs = 1000;
 
-// Tunnel hardware control stays disabled; this branch enables isolated DAC tests.
-constexpr bool TunnelHardwareControlEnabled = false;
-constexpr bool TunnelSafetyPrerequisitesVerified = false;
-constexpr bool TunnelSafeStopVerified = false;
+// Tunnel control uses the verified 0-10 V input; 0 V is the stop state.
+constexpr bool TunnelHardwareControlEnabled = true;
+constexpr bool TunnelSafetyPrerequisitesVerified = true;
+constexpr bool TunnelSafeStopVerified = true;
 constexpr float TunnelSafeStopVoltage = 0.0f;
 constexpr bool DacBenchTestEnabled = true;
 }  // namespace Config

@@ -17,8 +17,8 @@ status, see [PROJECT_SUMMARY.md](./PROJECT_SUMMARY.md).
 - `src/Calculations.cpp` filters each input independently.
 - `src/WebServer.cpp` provides the Wi-Fi, SPIFFS, JSON, test-control,
   team/calibration persistence, and CSV endpoints.
-- `src/WindTunnelControl.cpp` interpolates the supplied speed/RPM and
-  RPM/voltage measurements and controls the DFR0971 GP8403 DAC on its
+- `src/WindTunnelControl.cpp` estimates fan RPM from the supplied speed/RPM
+  measurements, fits the speed/voltage data, and controls the DFR0971 GP8403 DAC on its
   separate I2C bus.
 - `data/index.html` is the dashboard uploaded to SPIFFS.
 - `include/Config.h` holds hardware, sampling, calibration, speed-range, and
@@ -69,14 +69,12 @@ supports two methods:
   values are stored internally as volts; the calibration table and its CSV
   export display them as millivolts.
 
-Select a team and object, then enter a known weight range that brackets zero.
-Voltages must be strictly monotonic for each sensor. With three or more
-load-cell points, the firmware fits a monotonic quadratic least-squares curve;
-with two points, or when a quadratic fit would reverse direction, it uses a
-linear least-squares fit. It estimates the zero-load voltage and balances the
-force output before converting grams to Newtons. The load-cell curve is
-evaluated beyond its measured voltage points instead of imposing a runtime
-range cutoff. Amplifier curves are acquired from the Internal Testing >
+Select a team and object, then enter known weights that span zero. Entries may
+be in any order. The firmware fits a separate linear least-squares curve for
+each sensor and uses it to convert measured voltage to force; each channel
+must have varying calibration data. The load-cell curve is evaluated beyond
+its measured voltage points instead of imposing a runtime range cutoff.
+Amplifier curves are acquired from the Internal Testing >
 Amplifier Calibration tab. With the H-6910 and tunnel hardware disconnected,
 the sweep commands 0–10 V from the DAC in 1 V steps, waits two seconds at each
 point, then averages two seconds of distinct valid ADS1115 lift/drag readings.
@@ -194,11 +192,11 @@ sample-rate input is independent of real-time display polling.
 
 ## Wind-tunnel control and DFR0971 DAC
 
-The dashboard accepts typed start speeds from 4–40 mph, end speeds from
-20–40 mph, and an increment in 0.5 mph steps. Start speeds below the first
-workbook airspeed point use linear extrapolation from the first two
-speed-to-voltage pairs, down to 4 mph. Estimated fan RPM is calculated
-separately from the airspeed/RPM data.
+The dashboard accepts non-negative start and end speeds and positive
+increments. The test sweep is limited to 40 increments, and every requested
+speed must produce a voltage within the DAC's 0–10 V range. The default sweep
+remains 21–36 mph. Estimated fan RPM is calculated separately from the
+measured airspeed/RPM data and is unavailable outside that data range.
 Each speed first waits for the configured tunnel settling delay, then is held
 until steady state is reached or its configured wait limit expires. The final
 speed is held for the same condition. With a finite limit, the total configured
@@ -206,32 +204,29 @@ sweep duration is limited to one hour; selecting Never removes the time-based
 advance and may leave the test waiting indefinitely. Start Test runs the
 sweep; Skip Current Increment advances to the next configured speed, and Stop
 Test stops it.
-Wind-tunnel hardware control is
-disabled by default:
-`TunnelHardwareControlEnabled`, `TunnelSafetyPrerequisitesVerified`, and
-`TunnelSafeStopVerified` are false. On the `dac-bench-test` branch,
-`DacBenchTestEnabled` is true to expose the isolated bench controls. Startup
-only initializes the DAC; a voltage is sent only after an explicit dashboard
-command. Physical wind-tunnel control remains unavailable.
+Wind-tunnel hardware control is enabled in `Config.h`. The operator confirmed
+the tunnel's 0–10 V command range, 0 V off state, and manual operation up to
+9.10 V. Startup and Stop command 0 V; a test start sends the regression voltage
+for its first speed, and each increment commands its corresponding voltage.
+The DAC output is not measured by the ESP32; use a multimeter to verify the
+physical output.
 Displayed windspeed is estimated using the tunnel's calibrated
-windspeed-to-fan-speed interpolation (reported fit `R² = 1`). In simulation
-mode this is the requested calibrated setpoint, not a physical output reading.
+windspeed-to-fan-speed interpolation (reported fit `R² = 1`); it is not a
+physical windspeed reading.
 
-The DAC's speed-to-voltage interpolation uses the supplied workbook's
-`Airspeed (mph)` and `Estimated Voltage Control (V)` data, stored in
-`include/DacCalibration.h`. The separate RPM-to-voltage measurements are also
-kept there; estimated fan RPM continues to use the airspeed/RPM data. Speeds
-below the first workbook point are extrapolated from its first two
-speed-to-voltage points down to the configured 4 mph minimum. The last
-workbook point is 39.98 mph, so 40 mph remains unavailable pending additional
-measurements. For example, 30 mph calculates to approximately 6.82 V.
+The DAC's speed-to-voltage command uses a least-squares line fitted to the
+supplied workbook's `Airspeed (mph)` and `Estimated Voltage Control (V)` data
+in `include/DacCalibration.h` (slope 0.22738437 V/mph, intercept
+-0.00063891 V, `R² = 0.99999981`). The fit is extrapolated, but requests are
+rejected if they would require a command outside 0–10 V; boundary rounding is
+clamped so the DAC command never exceeds 10 V. The separate RPM measurements
+remain available only as an estimate within their measured range. For example,
+30 mph calculates to approximately 6.82 V.
 No DAC output calibration table is applied; tunnel and bench commands are
 sent directly to the DAC in millivolts. The DAC Test field accepts a VOUT0
 command in mV. The ESP32 has no analog output readback, so meter verification
 is still required.
-`MinTunnelSpeedMph`, `MinTunnelEndSpeedMph`, `MaxTunnelSpeedMph`,
-`TunnelSpeedStepMph`, and
-`TunnelStabilizationPeriodMs` are in `include/Config.h`. The stabilization
+`TunnelStabilizationPeriodMs` is in `include/Config.h`. The stabilization
 timer is not evidence that the tunnel reached the requested speed.
 
 The DAC is the **DFRobot DFR0971 (GP8403)**, a 12-bit, 0–10 V I2C DAC. The
@@ -275,22 +270,16 @@ shifter if SDA or SCL pull-ups rise to 5 V. Do not connect 5 V to ESP32 GPIOs.
 See the [system wiring diagram](./wiring-diagram.svg) for the current pin map,
 shared buses, power notes, single-ended sensor inputs, and DAC safety boundary.
 
-Keep the DAC's analog VOUT0 disconnected from the H-6910 until the tunnel's
-analog input range, polarity, common reference, enable circuit, and safe-stop
-behavior have been confirmed from its documentation and independently
-tested. A 0 V DAC command is **not** treated as a verified fan stop. Physical
-control is blocked unless the hardware enable, safety prerequisites, and
-verified safe-stop configuration are all explicitly enabled in `Config.h`.
-The hardware emergency stop must remain independent of the ESP32.
+The operator reports the DAC-to-tunnel connection and 0 V stop state have been
+verified. The DAC's analog VOUT0 controls the H-6910; the ESP32 cannot read
+back its voltage. A multimeter is required to verify the physical output.
 
 ### Isolated DAC bench test
 
 1. Leave the H-6910 disconnected from both DAC output channels.
 2. Verify the ADS1115/display GPIO21/22 bus, DAC GPIO26/27 bus, and their
-   power/ground wiring. On the
-   `dac-bench-test` branch,
-   `DacBenchTestEnabled` is already `true`; keep
-   `TunnelHardwareControlEnabled = false`.
+   power/ground wiring. For isolated bench testing only, disconnect VOUT0 from
+   the H-6910 and set `TunnelHardwareControlEnabled = false`.
 3. Build and upload the firmware. The DAC bus waits 500 ms before
    initialization to let its external supply stabilize. Startup only
    initializes and configures the DAC; it does not automatically command a
@@ -301,18 +290,16 @@ The hardware emergency stop must remain independent of the ESP32.
    body such as `{"voltage":5}`. Measure VOUT0 relative to DAC GND with a
    multimeter; the GP8403 DAC has no analog output readback.
 6. Send `POST /api/tunnel/bench-stop` and verify the output is 0 V with the
-   meter. Keep the H-6910 disconnected; this is not a certified safe-stop.
+   meter. Keep the H-6910 disconnected during bench testing.
 7. Set `DacBenchTestEnabled = false` after bench testing.
 
-The dashboard's **Internal Testing** checkbox in the header reveals a
-**DAC Test** tab when selected. It supports explicit 0–10 V VOUT0 commands and
-a return-to-zero/stop action. DAC bench API routes remain gated by
-configuration.
+The dashboard's **Internal Testing** checkbox reveals a **DAC Test** tab only
+when hardware tunnel control is disabled. It supports explicit 0–10 V VOUT0
+commands and a return-to-zero/stop action.
 ADS1115 real-time readings are read-only and do not inject or override sensor readings.
 Bench controls are available only when `DacBenchTestEnabled` is true and
 `TunnelHardwareControlEnabled` is false. Bench commands cannot be used
-concurrently with hardware tunnel mode, and a normal tunnel test is blocked
-until bench mode is returned to 0 V and stopped.
+concurrently with hardware tunnel mode.
 
 Team API: `GET /api/teams`, `POST /api/teams` with `{"name":"Team name"}`,
 and `POST /api/team/select` with `{"name":"Team name"}`. Calibration status is
@@ -353,7 +340,7 @@ pushed over a persistent WebSocket connection. The ESP32 batches up to ten
 samples or 250 ms of readings into each message, whichever comes first, and
 the dashboard redraws the graph once per batch. If a client cannot accept a
 batch, it is discarded rather than queued behind stale measurements. The
-measurements graph shows filtered output voltage in millivolts and stays
+measurements graph shows calibrated force in the selected display units and stays
 visible until another test is started. CSV contains samples collected during
 the current or most recently completed test.
 
@@ -365,10 +352,9 @@ API: `GET /`, `GET /api/status`, WebSocket `/api/ws`, `POST /api/start`,
 
 - PlatformIO firmware build: passed.
 - PlatformIO SPIFFS filesystem build: passed.
-- Workbook speed-to-voltage interpolation: 25, 30, and 35 mph are within the
-  supplied measurements; 20 mph uses a small low-end extrapolation. The
-  workbook ends at 39.98 mph, so 40 mph remains unavailable.
-- DFR0971 output voltage, DAC wiring, H-6910 operation, and steady-state
-  behavior require physical hardware verification; none were tested.
-  Wind-tunnel hardware control remains disabled; isolated DAC bench mode is
-  enabled but requires an explicit dashboard command.
+- Workbook speed-to-voltage regression: slope 0.22738437 V/mph,
+  intercept -0.00063891 V, `R² = 0.99999981`. Regression outputs are bounded
+  to 0–10 V, with out-of-range speeds rejected.
+- Firmware and filesystem builds passed. Physical DAC voltage is not readable
+  by the ESP32; the operator reports prior tunnel operation through 9.10 V.
+  Verify commanded output with a multimeter during testing.

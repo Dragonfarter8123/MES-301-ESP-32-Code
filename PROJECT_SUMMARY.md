@@ -7,9 +7,8 @@ through separate instrumentation amplifiers and an ADS1115 analog-to-digital
 converter. The lift amplifier output is read single-ended on ADS1115 A3 and
 the drag amplifier output on A0, both relative to shared ground. The ESP32
 hosts a browser dashboard for live readings, load-cell calibration, test
-sweeps, and CSV export. A separate DFRobot DFR0971 DAC can be bench-tested,
-but the tunnel controller is intentionally disconnected and automatic fan
-control is disabled.
+sweeps, and CSV export. A DFRobot DFR0971 DAC commands the tunnel controller
+from the fitted speed-to-voltage curve; physical voltage is monitored externally.
 
 ## Circuit overview
 
@@ -97,7 +96,10 @@ calibration while preserving the original Standard calibration path.
   to 50 Hz.
 - **Calibration:** Standard mode maps measured amplifier-output voltage to
   force. Cascaded mode first reverses the saved linear amplifier curve to
-  infer the load-cell voltage, then applies the selected team's curve.
+  infer the load-cell voltage, then applies the selected team's linear
+  least-squares calibration. Load-cell calibration weights can be entered in
+  any order; each sensor's fitted voltage-versus-weight line is inverted to
+  estimate force, and calibration weights must span zero.
   Real-time force and inferred amplifier-input readings each use trailing
   five-second averages. Both groups are fully hidden until **Additional
   information** is selected. Inferred input uses global amplifier calibration
@@ -115,17 +117,22 @@ calibration while preserving the original Standard calibration path.
   calibration data as a client-side JSON file and import it later. Import
   validates the file, replaces teams with matching names, adds new teams,
   preserves teams not present in the file, and imports the global amplifier
-  curves and offset separately from teams. The version-1 backup schema
-  supports up to 20 teams and 51 points per object calibration. Import requests
+  curves and offset separately from teams. Older files may omit the schema
+  version, either object calibration, or either amplifier channel; missing
+  calibration data is left blank. The version-1 backup schema supports up to
+  20 teams and 51 points per object calibration. Import requests
   are buffered across HTTP body chunks and limited to 256 KiB. Back up
   calibration before uploading a new SPIFFS filesystem image, since that
   upload can erase the stored records.
 - **DAC and tunnel safety:** The DAC test accepts direct millivolt commands;
   its range is 0–10,000 mV with 1 mV command steps. No DAC output calibration
   table or hardcoded amplifier curve is applied, and the ESP32 cannot read
-  back the physical DAC output. DAC bench testing is enabled, but tunnel
-  hardware control and its safety-verification flags remain disabled. Test
-  sweeps are therefore simulation-only and do not command the fan.
+  back the physical DAC output. Tunnel hardware control and its configuration
+  flags are enabled. Startup and Stop command 0 V; test starts and increments
+  command the fitted voltage for the requested speed. The operator reports
+  the 0–10 V range and operation through 9.10 V have been verified. Commands
+  use a least-squares fit to the existing workbook points (R² = 0.99999981)
+  and are restricted to 0–10 V.
 - **Test and export:** The default sweep is 21–36 mph in 5 mph steps, with a
   120-second per-speed limit, five-second tunnel settling delay, five-second
   moving-average window, and ten-second steady-state hold. CSV export contains
@@ -138,8 +145,8 @@ calibration while preserving the original Standard calibration path.
   against the full moving average. The sub-window defaults to one second; for
   a full window of one second or less, it is one-fifth of that duration. The
   Run Test page continues to show live force before steady state and charts
-  amplifier-calibrated inferred input voltage instead of ADC counts/output
-  voltage.
+  calibrated force (in the shared Overview/Test Setup unit selection) instead
+  of ADC counts or inferred input voltage.
 
 ## Version history and branch decision
 
@@ -201,10 +208,10 @@ separately from team/load-cell calibration.
 
 ## Current limits and verification status
 
-- Test sweeps are in **simulation mode**. `TunnelHardwareControlEnabled` is
-  false, safety prerequisites are not marked verified, and the H-6910 must
-  remain disconnected until its input range, polarity, common reference, and
-  safe-stop behavior have been independently confirmed.
+- Tunnel hardware control is enabled. The ESP32 cannot verify physical DAC
+voltage or actual windspeed; the operator reports 0 V is off and the tunnel
+has been manually operated through 9.10 V. Use a multimeter to monitor DAC
+output during a test.
 - Firmware (`platformio run`) and SPIFFS (`platformio run -t buildfs`) builds
   pass. `git diff --check` passes. Browser checks with mocked API responses
   verified that real-time boxes are fully hidden until enabled, inferred
