@@ -55,12 +55,19 @@ struct CalibrationLine {
   double intercept = 0.0;
 };
 
+struct ForceDisplayOffsets {
+  float lift = 0.0f;
+  float drag = 0.0f;
+};
+
 struct TeamRecord {
   String name;
   std::vector<CalibrationPoint> calibration4424;
   std::vector<CalibrationPoint> calibration6412;
   String calibrationMode4424;
   String calibrationMode6412;
+  ForceDisplayOffsets displayOffsets4424;
+  ForceDisplayOffsets displayOffsets6412;
 };
 
 struct TestSample {
@@ -436,6 +443,34 @@ bool validCalibrationObject(const String &object) {
   return object == "NACA 4424" || object == "NACA 6412";
 }
 
+ForceDisplayOffsets &displayOffsetsForObject(TeamRecord &team,
+                                             const String &object) {
+  return object == "NACA 4424" ? team.displayOffsets4424
+                               : team.displayOffsets6412;
+}
+
+ForceDisplayOffsets displayOffsetsForObject(const TeamRecord *team,
+                                            const String &object) {
+  if (team == nullptr || !validCalibrationObject(object)) return {};
+  return object == "NACA 4424" ? team->displayOffsets4424
+                               : team->displayOffsets6412;
+}
+
+void writeDisplayOffsets(JsonObject target, ForceDisplayOffsets offsets) {
+  JsonObject values = target["displayOffsets"].to<JsonObject>();
+  values["lift"] = offsets.lift;
+  values["drag"] = offsets.drag;
+}
+
+ForceDisplayOffsets readDisplayOffsets(JsonVariantConst values) {
+  ForceDisplayOffsets offsets;
+  const float lift = values["lift"] | 0.0f;
+  const float drag = values["drag"] | 0.0f;
+  if (isfinite(lift)) offsets.lift = lift;
+  if (isfinite(drag)) offsets.drag = drag;
+  return offsets;
+}
+
 std::vector<CalibrationPoint> *calibrationForObject(TeamRecord &team,
                                                     const String &object) {
   if (object == "NACA 4424") return &team.calibration4424;
@@ -591,6 +626,8 @@ bool writeStationData(const std::vector<TeamRecord> &records,
       calibration["object"] = objects[objectIndex];
       calibration["mode"] =
           calibrationModeForObject(team, objects[objectIndex]);
+      writeDisplayOffsets(calibration,
+                          displayOffsetsForObject(&team, objects[objectIndex]));
       JsonArray points = calibration["points"].to<JsonArray>();
       for (const CalibrationPoint &point : *objectPoints[objectIndex]) {
         JsonObject entry = points.add<JsonObject>();
@@ -669,6 +706,8 @@ void loadStationData() {
           continue;
         }
         setCalibrationModeForObject(team, object, mode);
+        displayOffsetsForObject(team, object) =
+            readDisplayOffsets(calibration["displayOffsets"]);
         for (JsonObjectConst point :
              calibration["points"].as<JsonArrayConst>()) {
           points->push_back({point["weightGrams"] | NAN,
@@ -1733,10 +1772,11 @@ void broadcastRealtimeInputs() {
     calculateCalibratedForce =
         realtimeForceEnabled && forceCalibrationReadyForRealtime;
     if (calculateCalibratedForce) {
+      const ForceDisplayOffsets offsets = displayOffsetsForObject(team, calibrationObject);
       liftForceNewtons = calibratedForceNewtons(
-          team, calibrationObject, readings.lift.volts, true);
+          team, calibrationObject, readings.lift.volts, true) + offsets.lift;
       dragForceNewtons = calibratedForceNewtons(
-          team, calibrationObject, readings.drag.volts, false);
+          team, calibrationObject, readings.drag.volts, false) + offsets.drag;
     }
     unlockState();
   }
@@ -1828,6 +1868,7 @@ void handleCalibration(AsyncWebServerRequest *request) {
   response["team"] = currentTeam;
   response["object"] = object;
   response["mode"] = mode;
+  writeDisplayOffsets(response.as<JsonObject>(), displayOffsetsForObject(team, object));
   response["calibrationLoaded"] =
       points != nullptr && validCalibration(*points);
   response["forceCalibrationReady"] = forceCalibrationReady(team, object);
@@ -1856,16 +1897,24 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   const String channels = document["channels"] | "both";
   const String expectedTeam = document["team"] | "";
   const bool copySaved = document["copySavedToOtherObject"] | false;
+  const bool saveOffsets = document["displayOffsets"].is<JsonObject>();
+  const float liftOffset = document["displayOffsets"]["lift"] | NAN;
+  const float dragOffset = document["displayOffsets"]["drag"] | NAN;
   const bool saveLift = channels == "lift" || channels == "both";
   const bool saveDrag = channels == "drag" || channels == "both";
   if (!validCalibrationObject(object) ||
-      (!copySaved && (!validCalibrationMode(mode) || (!saveLift && !saveDrag)))) {
+      (!copySaved && !saveOffsets &&
+       (!validCalibrationMode(mode) || (!saveLift && !saveDrag)))) {
     sendError(request, 400, "Select a valid object, calibration method and channel");
+    return;
+  }
+  if (saveOffsets && (copySaved || !isfinite(liftOffset) || !isfinite(dragOffset))) {
+    sendError(request, 400, "Enter a finite display offset in newtons for each channel.");
     return;
   }
 
   std::vector<CalibrationPoint> points;
-  if (!copySaved) {
+  if (!copySaved && !saveOffsets) {
     JsonArrayConst entries = document["points"].as<JsonArrayConst>();
     if (entries.size() < 2 || entries.size() > MaxObjectCalibrationRows) {
       sendError(request, 400, "Enter between 2 and 51 points per selected channel");
@@ -1915,13 +1964,19 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   const String savedMode = calibrationModeForObject(*updated, object);
   auto &objectPoints = *calibrationForObject(*updated, object);
   auto &destinationPoints = *calibrationForObject(*updated, destination);
-  if (copySaved) {
+  if (saveOffsets) {
+    ForceDisplayOffsets &offsets = displayOffsetsForObject(*updated, object);
+    offsets.lift = liftOffset;
+    offsets.drag = dragOffset;
+  } else if (copySaved) {
     if (objectPoints.empty()) {
       unlockState();
       sendError(request, 409, "Save calibration for this object before syncing.");
       return;
     }
     destinationPoints = objectPoints;
+    displayOffsetsForObject(*updated, destination) =
+        displayOffsetsForObject(*updated, object);
   } else {
     const bool keepOther = (!saveLift && hasCalibrationChannel(objectPoints, true)) ||
                            (!saveDrag && hasCalibrationChannel(objectPoints, false));
@@ -1951,7 +2006,9 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
     }
     destinationPoints = std::move(points);
   }
-  setCalibrationModeForObject(*updated, destination, copySaved ? savedMode : mode);
+  if (!saveOffsets) {
+    setCalibrationModeForObject(*updated, destination, copySaved ? savedMode : mode);
+  }
   if (!writeStationData(updatedTeams, currentTeam)) {
     unlockState();
     sendError(request, 500, "Could not save calibration data to ESP32 storage");
@@ -1960,8 +2017,9 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   JsonDocument response;
   response["team"] = currentTeam;
   response["object"] = destination;
-  response["mode"] = copySaved ? savedMode : mode;
-  response["calibrationLoaded"] = true;
+  response["mode"] = calibrationModeForObject(*updated, destination);
+  response["calibrationLoaded"] = !destinationPoints.empty();
+  writeDisplayOffsets(response.as<JsonObject>(), displayOffsetsForObject(updated, destination));
   response["forceCalibrationReady"] = forceCalibrationReady(updated, destination);
   teams.swap(updatedTeams);
   unlockState();
@@ -2102,6 +2160,7 @@ void handleCalibrationDataExport(AsyncWebServerRequest *request) {
       JsonObject calibration = calibrations.add<JsonObject>();
       calibration["object"] = object;
       calibration["mode"] = calibrationModeForObject(team, object);
+      writeDisplayOffsets(calibration, displayOffsetsForObject(&team, object));
       JsonArray points = calibration["points"].to<JsonArray>();
       const std::vector<CalibrationPoint> *entries =
           calibrationForObject(team, object);
@@ -2234,6 +2293,8 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
         std::vector<CalibrationPoint> *points =
             calibrationForObject(team, object);
         setCalibrationModeForObject(team, object, mode);
+        displayOffsetsForObject(team, object) =
+            readDisplayOffsets(calibration["displayOffsets"]);
         if (pointsValue.is<JsonArrayConst>()) {
           const JsonArrayConst entries = pointsValue.as<JsonArrayConst>();
           if (entries.size() > MaxObjectCalibrationRows) {
@@ -2507,13 +2568,15 @@ void handleStatus(AsyncWebServerRequest *request) {
                       : "standard";
   const bool teamForceCalibrationReady =
       forceCalibrationReady(team, selectedObject);
+  const ForceDisplayOffsets offsets =
+      displayOffsetsForObject(findTeam(current.team), current.airfoil);
   JsonArray results = response["incrementResults"].to<JsonArray>();
   for (uint32_t i = 0; i < incrementResultCount; ++i) {
     const IncrementResult &result = incrementResults[i];
     JsonObject row = results.add<JsonObject>();
     row["speed"] = result.speed;
-    if (isfinite(result.lift)) row["lift"] = result.lift;
-    if (isfinite(result.drag)) row["drag"] = result.drag;
+    if (isfinite(result.lift)) row["lift"] = result.lift + offsets.lift;
+    if (isfinite(result.drag)) row["drag"] = result.drag + offsets.drag;
     row["outcome"] = incrementOutcomeLabel(result.outcome);
   }
   unlockState();
@@ -2933,6 +2996,8 @@ void updateWebServer() {
     }
 
     if (measurementSocket.count() > 0) {
+      const ForceDisplayOffsets offsets =
+          displayOffsetsForObject(team, settings.airfoil);
       JsonDocument measurement;
       addTestProgress(measurement, settings, true, true, false);
       measurement["controlError"] = testControlError;
@@ -2970,24 +3035,24 @@ void updateWebServer() {
       }
       measurement["sampleSequence"] = values.sequence;
       if (liftEnabled && liftCalibrated) {
-        measurement["lift"] = lift;
+        measurement["lift"] = lift + offsets.lift;
       } else {
         measurement["lift"] = nullptr;
       }
       if (dragEnabled && dragCalibrated) {
-        measurement["drag"] = drag;
+        measurement["drag"] = drag + offsets.drag;
       } else {
         measurement["drag"] = nullptr;
       }
       if (liftEnabled && liftSteadyState.hasLastSteadyValue) {
         measurement["steadyStateLift"] =
-            liftSteadyState.lastSteadyValue;
+            liftSteadyState.lastSteadyValue + offsets.lift;
       } else {
         measurement["steadyStateLift"] = nullptr;
       }
       if (dragEnabled && dragSteadyState.hasLastSteadyValue) {
         measurement["steadyStateDrag"] =
-            dragSteadyState.lastSteadyValue;
+            dragSteadyState.lastSteadyValue + offsets.drag;
       } else {
         measurement["steadyStateDrag"] = nullptr;
       }
@@ -2999,6 +3064,8 @@ void updateWebServer() {
       millis() - lastMeasurementHeartbeatAt >=
           MeasurementHeartbeatIntervalMs) {
     lastMeasurementHeartbeatAt = millis();
+    const ForceDisplayOffsets offsets =
+        displayOffsetsForObject(findTeam(settings.team), settings.airfoil);
     JsonDocument heartbeat;
     addTestProgress(heartbeat, settings, true, testSampleCount > 0, false);
     heartbeat["controlError"] = testControlError;
@@ -3012,12 +3079,12 @@ void updateWebServer() {
     heartbeat["lift"] = nullptr;
     heartbeat["drag"] = nullptr;
     if (settings.showLift && liftSteadyState.hasLastSteadyValue) {
-      heartbeat["steadyStateLift"] = liftSteadyState.lastSteadyValue;
+      heartbeat["steadyStateLift"] = liftSteadyState.lastSteadyValue + offsets.lift;
     } else {
       heartbeat["steadyStateLift"] = nullptr;
     }
     if (settings.showDrag && dragSteadyState.hasLastSteadyValue) {
-      heartbeat["steadyStateDrag"] = dragSteadyState.lastSteadyValue;
+      heartbeat["steadyStateDrag"] = dragSteadyState.lastSteadyValue + offsets.drag;
     } else {
       heartbeat["steadyStateDrag"] = nullptr;
     }

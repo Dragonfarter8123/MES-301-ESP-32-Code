@@ -407,6 +407,24 @@
             <input id="calibrationImportFile" type="file" accept=".json,application/json" hidden onchange="importAllCalibrationData(this)">
           </div>
           <div class="message" id="calibrationMessage" role="status"></div>
+          <h3>Force display offsets</h3>
+          <p class="muted">Added to displayed force for this team and object. Calibration curves, steady-state checks, and exported data are unchanged.</p>
+          <div class="form-grid two">
+            <div>
+              <label for="liftDisplayOffset">Lift offset (N)</label>
+              <input id="liftDisplayOffset" type="number" step="any" value="0" required>
+            </div>
+            <div>
+              <label for="dragDisplayOffset">Drag offset (N)</label>
+              <input id="dragDisplayOffset" type="number" step="any" value="0" required>
+            </div>
+          </div>
+          <div class="actions">
+            <button type="button" onclick="copyDisplayOffset('liftDisplayOffset', 'dragDisplayOffset')">Copy Lift Offset to Drag</button>
+            <button type="button" onclick="copyDisplayOffset('dragDisplayOffset', 'liftDisplayOffset')">Copy Drag Offset to Lift</button>
+            <button type="button" onclick="saveDisplayOffsets()">Save Display Offsets</button>
+          </div>
+          <div class="message" id="displayOffsetMessage" role="status"></div>
         </div>
       </div>
     </section>
@@ -1801,6 +1819,9 @@
         $('amplifierCalibrationStatus').textContent =
           `Saved amplifier curves — lift: ${result.liftAmplifierCalibrationLoaded ? 'ready' : 'not configured'}; drag: ${result.dragAmplifierCalibrationLoaded ? 'ready' : 'not configured'}.`;
         $('calibrationTeam').textContent = result.team || 'No team selected';
+        $('liftDisplayOffset').value = result.displayOffsets?.lift ?? 0;
+        $('dragDisplayOffset').value = result.displayOffsets?.drag ?? 0;
+        $('displayOffsetMessage').textContent = '';
         renderCalibrationRows(result.points || []);
         $('calibrationMessage').textContent = calibrationLoaded
           ? `${object}: lift ${result.liftCalibrationLoaded ? 'calibrated' : 'not calibrated'}, drag ${result.dragCalibrationLoaded ? 'calibrated' : 'not calibrated'}.`
@@ -2248,6 +2269,41 @@
         }
       } catch (error) {
         $('calibrationMessage').textContent = `Could not save calibration: ${error.message}`;
+      }
+    }
+
+    function copyDisplayOffset(sourceId, targetId) {
+      const source = $(sourceId);
+      if (!source.reportValidity()) return;
+      $(targetId).value = source.value;
+      $('displayOffsetMessage').textContent = 'Offsets match. Save Display Offsets to apply them.';
+    }
+
+    async function saveDisplayOffsets() {
+      const team = $('team').value;
+      const object = $('calibrationObject').value;
+      const message = $('displayOffsetMessage');
+      if (!team) {
+        message.textContent = 'Select a team before saving display offsets.';
+        return;
+      }
+      const lift = $('liftDisplayOffset');
+      const drag = $('dragDisplayOffset');
+      if (!lift.reportValidity() || !drag.reportValidity()) return;
+      try {
+        await requestJson(API.calibration, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ team, object, displayOffsets: {
+            lift: lift.valueAsNumber,
+            drag: drag.valueAsNumber
+          } })
+        });
+        if ($('team').value === team && $('calibrationObject').value === object) {
+          message.textContent = 'Display offsets saved.';
+        }
+      } catch (error) {
+        message.textContent = `Could not save display offsets: ${error.message}`;
       }
     }
 
