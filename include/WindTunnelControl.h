@@ -17,8 +17,6 @@ struct WindTunnelControlStatus {
   bool outputVoltageVerified;
   bool benchTestActive;
   float commandedDacVoltage;
-  float dacInputCommandMillivolts;
-  float calibratedOutputMillivolts;
 };
 
 struct I2cBusScanResult {
@@ -48,6 +46,3 @@ WindTunnelControlStatus getWindTunnelControlStatus();
 float mphToRPM(float mph);
 float rpmToVoltage(float rpm);
 float mphToVoltage(float mph);
-bool getDACCalibrationForOutputMillivolts(
-    float targetOutputMillivolts, uint16_t &dacInputCommandMillivolts,
-    float &calibratedOutputMillivolts);

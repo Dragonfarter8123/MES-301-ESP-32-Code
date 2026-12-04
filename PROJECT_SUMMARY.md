@@ -33,8 +33,8 @@ control is disabled.
 - **Ground and safety:** ESP32, ADS1115, display, amplifier, and DAC grounds
   must be connected as required by their modules and share the signal
   reference. Check all actual module pin labels and voltage limits before
-  wiring. The ADS1115's selected ±4.096 V conversion range does not make its
-  input pins safe above their supply rails.
+  wiring. The ADS1115 uses its ±0.512 V full-scale range (8x gain); readings
+  above this range saturate, and input pins must remain within device limits.
 
 See the [system wiring diagram](./wiring-diagram.svg) for the visual pin map
 and safety notes.
@@ -45,10 +45,7 @@ The ESP32 reads the ADS1115 channels sequentially, converts counts to volts,
 and filters each channel before test logging. The dashboard can show live
 amplifier-output voltage and ADC counts over a WebSocket, plot a rolling
 30-second trace, and show trailing five-second averages for inferred
-amplifier-input voltage and calibrated force. Operators can capture a
-ten-second average from distinct valid paired readings, including amplifier
-output voltage, ADC counts, inferred amplifier-input voltage, and calibrated
-force.
+amplifier-input voltage and calibrated force.
 
 Operators can create teams and calibrate lift and drag against known weights
 for either test object. Calibration is stored on the ESP32 in SPIFFS. During a

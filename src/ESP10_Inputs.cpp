@@ -84,7 +84,7 @@ bool initializeLoadCellInputs() {
   ads.setDataRate(Config::AdsDataRate);
   setAdsConnected(true);
   setAdsError("");
-  Serial.println("ADS1115 detected; gain full-scale setting is +/- 4.096 V.");
+  Serial.println("ADS1115 detected; gain full-scale setting is +/- 0.512 V.");
   if (Config::UseSingleEndedInputs) {
     Serial.printf("ADC inputs: single-ended lift A%u, drag A%u.\n",
                   static_cast<unsigned>(Config::LiftSingleEndedChannel),

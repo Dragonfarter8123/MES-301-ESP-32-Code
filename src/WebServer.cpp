@@ -123,7 +123,6 @@ String realtimeCalibrationTeam;
 String realtimeCalibrationObject = "NACA 4424";
 bool realtimeSelectionReceived = false;
 bool realtimeForceEnabled = false;
-bool realtimeCaptureEnabled = false;
 bool wifiAddressPrinted = false;
 bool spiffsMounted = false;
 String pendingMeasurementBatch;
@@ -439,7 +438,6 @@ bool writeAmplifierCalibration(
     const std::vector<AmplifierCalibration::Point> &liftPoints,
     const std::vector<AmplifierCalibration::Point> &dragPoints) {
   JsonDocument document;
-  document["dacTransferVersion"] = DacCalibration::TransferDataVersion;
   JsonArray lift = document["lift"].to<JsonArray>();
   JsonArray drag = document["drag"].to<JsonArray>();
   for (const AmplifierCalibration::Point &point : liftPoints) {
@@ -500,13 +498,9 @@ void loadAmplifierCalibration() {
   JsonDocument document;
   const DeserializationError error = deserializeJson(document, file);
   file.close();
-  const unsigned dacTransferVersion =
-      document["dacTransferVersion"] | 0U;
-  if (error || dacTransferVersion != DacCalibration::TransferDataVersion ||
-      !document["lift"].is<JsonArray>() ||
+  if (error || !document["lift"].is<JsonArray>() ||
       !document["drag"].is<JsonArray>()) {
-    Serial.println(
-        "ERROR: Saved amplifier calibration is invalid or predates the DAC transfer correction; rerun amplifier calibration.");
+    Serial.println("ERROR: Saved amplifier calibration is invalid.");
     return;
   }
 
@@ -772,10 +766,6 @@ void handleRealtimeInputSocketEvent(AsyncWebSocket *,
                                     AwsEventType type, void *arg,
                                     uint8_t *data, size_t length) {
   if (type == WS_EVT_DISCONNECT) {
-    if (lockState()) {
-      realtimeCaptureEnabled = false;
-      unlockState();
-    }
     return;
   }
   if (type != WS_EVT_DATA || client == nullptr || arg == nullptr) return;
@@ -796,8 +786,6 @@ void handleRealtimeInputSocketEvent(AsyncWebSocket *,
   const char *object = document["object"] | "";
   const bool showCalibratedForce =
       document["showCalibratedForce"] | false;
-  const bool captureCalibratedAverage =
-      document["captureCalibratedAverage"] | false;
   if (strlen(teamName) > MaxTeamNameLength ||
       !validCalibrationObject(String(object))) {
     client->text("{\"error\":\"Select a valid team and supported test object\"}");
@@ -816,7 +804,6 @@ void handleRealtimeInputSocketEvent(AsyncWebSocket *,
   realtimeCalibrationObject = object;
   realtimeSelectionReceived = true;
   realtimeForceEnabled = showCalibratedForce;
-  realtimeCaptureEnabled = captureCalibratedAverage;
   unlockState();
 }
 
@@ -907,18 +894,6 @@ void addTunnelStatus(JsonDocument &response) {
     response["commandedVoltage"] = status.commandedDacVoltage;
   } else {
     response["commandedVoltage"] = nullptr;
-  }
-  if (isfinite(status.dacInputCommandMillivolts)) {
-    response["dacInputCommandMillivolts"] =
-        status.dacInputCommandMillivolts;
-  } else {
-    response["dacInputCommandMillivolts"] = nullptr;
-  }
-  if (isfinite(status.calibratedOutputMillivolts)) {
-    response["calibratedOutputMillivolts"] =
-        status.calibratedOutputMillivolts;
-  } else {
-    response["calibratedOutputMillivolts"] = nullptr;
   }
   response["commandAccepted"] = status.commandAccepted;
   response["outputVoltageVerified"] = status.outputVoltageVerified;
@@ -1375,18 +1350,8 @@ void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
                 "Each point must contain at least five valid ADS1115 pairs across the 0–10 V, 1 V-step sweep.");
       return;
     }
-    uint16_t dacInputCommandMillivolts = 0;
-    float calibratedOutputMillivolts = NAN;
-    if (!getDACCalibrationForOutputMillivolts(
-            dacVoltage * 1000.0f, dacInputCommandMillivolts,
-            calibratedOutputMillivolts)) {
-      sendError(request, 400,
-                "Could not calculate the DAC-calibrated amplifier input.");
-      return;
-    }
     const float calculatedInput =
-        calibratedOutputMillivolts / 1000.0f *
-        AmplifierCalibration::DividerRatio;
+        dacVoltage * AmplifierCalibration::DividerRatio;
     liftPoints.push_back({calculatedInput, liftOutput});
     dragPoints.push_back({calculatedInput, dragOutput});
     ++pointIndex;
@@ -1485,8 +1450,7 @@ void broadcastRealtimeInputs() {
     forceCalibrationReadyForRealtime =
         forceCalibrationReady(team, calibrationObject);
     forceDisplayRequested = realtimeForceEnabled;
-    calculateCalibratedForce =
-        realtimeForceEnabled || realtimeCaptureEnabled;
+    calculateCalibratedForce = realtimeForceEnabled;
     if (calculateCalibratedForce) {
       amplifierInputVoltageFromAdc(
           readings.lift.volts, true, liftAmplifierInputVolts);

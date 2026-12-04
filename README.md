@@ -38,19 +38,20 @@ Without this local file, the firmware still builds and starts the web server,
 but does not connect to Wi-Fi.
 
 The default ADC configuration is address `0x48`, SDA 21, SCL 22, gain
-`GAIN_ONE` (±4.096 V full-scale setting), single-ended lift input A3, and
+`GAIN_EIGHT` (±0.512 V full-scale setting, 8x gain), single-ended lift input A3, and
 single-ended drag input A0. The configured 10 V load-cell excitation is an
 external bridge supply; it is not measured by the ADS1115 and must never be
 connected to an ADS1115 or ESP32 input. The CSV records this configured
 excitation value as setup metadata, not as a measured voltage.
 
 **Check analog voltage compatibility before connecting amplifier outputs.**
-Although `GAIN_ONE` selects a ±4.096 V full-scale range, it does not change the
-ADS1115's supply or input-pin limits. The ADS1115 is powered from 3.3 V, so
-verify that each amplifier's output and common-mode voltage are valid for that
-device before connection. The amplifier output range is reported to be below
-1 V, but must be confirmed with a meter. The amplifier supply rails, gain, and
-reference also need to be verified against the actual hardware.
+Although `GAIN_EIGHT` selects a ±0.512 V conversion range, it does not change
+the ADS1115's supply or input-pin limits. The ADS1115 is powered from 3.3 V, so
+verify that each amplifier's output stays within both the selected conversion
+range and the device input limits; readings above 0.512 V will saturate at
+this gain. Confirm output and common-mode voltage with a meter before
+connection. The amplifier supply rails, gain, and reference also need to be
+verified against the actual hardware.
 
 Create teams in the dashboard; team names and the selected team are saved in
 SPIFFS (`/station.json`) and survive restart or power loss. Calibration is
@@ -79,15 +80,11 @@ the sweep commands 0–10 V from the DAC in 1 V steps, waits two seconds at each
 point, then averages two seconds of distinct valid ADS1115 lift/drag readings.
 Each point requires at least five valid paired readings. The sweep attempts to
 return the DAC to 0 V on completion, cancellation, or error, reports cleanup
-failures, and only applies a complete valid sweep. Each DAC setpoint passes
-through the DAC transfer correction; the divider input is calculated from the
-predicted calibrated DAC output for the rounded DAC command, not from the
-uncorrected setpoint. This includes the measured 3.2 mV DAC output at a 0 mV
-target. The amplifier input is calculated using the 266.85 kΩ / 0.9852 kΩ
-divider, and the averaged ADS1115 voltage is stored as the measured amplifier
-output. Both channels must produce a positive linear fit. Previously saved
-amplifier points made before DAC transfer correction are considered stale and
-must be reacquired. Calibration is saved
+failures, and only applies a complete valid sweep. No DAC output calibration
+curve is applied: the divider input is calculated from the commanded DAC
+voltage using the 266.85 kΩ / 0.9852 kΩ divider, and the averaged ADS1115
+voltage is stored as the measured amplifier output. Both channels must produce
+a positive linear fit. Calibration is saved
 separately in SPIFFS as `/amplifier_calibration.json` and is used by cascaded
 force conversion after restart. Filesystem uploads can erase SPIFFS
 calibration data, so preserve it before using `uploadfs`. The firmware fits a
@@ -200,14 +197,10 @@ below the first workbook point are extrapolated from its first two
 speed-to-voltage points down to the configured 4 mph minimum. The last
 workbook point is 39.98 mph, so 40 mph remains unavailable pending additional
 measurements. For example, 30 mph calculates to approximately 6.82 V.
-The same header stores the measured DAC transfer pairs (`Vi` command to `Vo`
-output, in mV). Before sending any requested output—including tunnel-control
-targets and bench commands—the firmware inversely interpolates that curve to
-choose the DAC input command. At a requested 0 mV, the command is clamped to
-0 mV; the measured 3.2 mV zero-output offset cannot be corrected with a
-nonnegative DAC command. The DAC Test field accepts the requested VOUT0 target
-in mV and shows the corrected DAC input command. The ESP32 has no analog
-output readback, so meter verification is still required.
+No DAC output calibration table is applied; tunnel and bench commands are
+sent directly to the DAC in millivolts. The DAC Test field accepts a VOUT0
+command in mV. The ESP32 has no analog output readback, so meter verification
+is still required.
 `MinTunnelSpeedMph`, `MinTunnelEndSpeedMph`, `MaxTunnelSpeedMph`,
 `TunnelSpeedStepMph`, and
 `TunnelStabilizationPeriodMs` are in `include/Config.h`. The stabilization

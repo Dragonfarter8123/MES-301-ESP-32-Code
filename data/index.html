@@ -336,43 +336,6 @@
               <div class="raw">Amplifier output · raw ADC counts: <span id="realtimeDragCounts">—</span></div>
             </div>
           </div>
-          <div class="actions" style="margin-top: 16px">
-            <button type="button" id="realtimeAverageBtn" onclick="captureRealtimeAverage()">Capture 10-second average</button>
-            <span class="muted">Captures amplifier output voltage, ADC counts, inferred amplifier input, and calibrated force.</span>
-          </div>
-          <div class="measurements" aria-label="Ten-second average readings">
-            <div class="measure">
-              <h3>Lift · 10-second average</h3>
-              <div class="force" id="realtimeLiftAverage">—</div>
-              <div class="raw">Average ADC counts: <span id="realtimeLiftAverageCounts">—</span></div>
-            </div>
-            <div class="measure">
-              <h3>Drag · 10-second average</h3>
-              <div class="force" id="realtimeDragAverage">—</div>
-              <div class="raw">Average ADC counts: <span id="realtimeDragAverageCounts">—</span></div>
-            </div>
-            <div class="measure">
-              <h3>Lift · inferred amplifier input</h3>
-              <div class="force" id="realtimeLiftAmplifierCaptureAverage">—</div>
-              <div class="raw">Valid readings: <span id="realtimeLiftAmplifierCaptureCount">—</span></div>
-            </div>
-            <div class="measure">
-              <h3>Drag · inferred amplifier input</h3>
-              <div class="force" id="realtimeDragAmplifierCaptureAverage">—</div>
-              <div class="raw">Valid readings: <span id="realtimeDragAmplifierCaptureCount">—</span></div>
-            </div>
-            <div class="measure">
-              <h3>Lift · calibrated force</h3>
-              <div class="force" id="realtimeLiftForceCaptureAverage">—</div>
-              <div class="raw">Valid readings: <span id="realtimeLiftForceCaptureCount">—</span></div>
-            </div>
-            <div class="measure">
-              <h3>Drag · calibrated force</h3>
-              <div class="force" id="realtimeDragForceCaptureAverage">—</div>
-              <div class="raw">Valid readings: <span id="realtimeDragForceCaptureCount">—</span></div>
-            </div>
-          </div>
-          <div class="message" id="realtimeAverageStatus" role="status" aria-live="polite">Start a capture when live readings are connected.</div>
           <h3>Live Output Voltage · Last 30 Seconds</h3>
           <div class="muted">The ADS1115 measures each amplifier output relative to common ground. The configured 10 V load-cell excitation is external and is not an ADC input.</div>
           <div class="notice">Amplifier outputs are reported below 1 V; meter-check output and common-mode levels against the ADS1115 input limits before connecting.</div>
@@ -444,7 +407,7 @@
             <div>
               <label for="dacTestVoltage">VOUT0 target output (mV)</label>
               <input id="dacTestVoltage" type="number" min="0" max="10000" step="1" value="0" required>
-              <div class="muted">DFR0971 output range: 0–10,000 mV · 1 mV target increments with DAC transfer correction.</div>
+              <div class="muted">DFR0971 output range: 0–10,000 mV · 1 mV command increments. No DAC output calibration is applied.</div>
             </div>
             <div>
               <label>DAC status</label>
@@ -546,8 +509,6 @@
     let calibratedForceAverageSamples = { lift: [], drag: [] };
     let lastRealtimeCalibrationSequence = null;
     let realtimeCalibrationAverageSelection = '';
-    let realtimeAverageCapture = null;
-    let realtimeAverageTimer = null;
     let latestTestMeasurement = null;
     let calibrationAverageCapture = null;
     let calibrationCaptureSocket = null;
@@ -618,18 +579,8 @@
 
     function updateDacTestStatus(status) {
       const voltage = status.commandedVoltage;
-      const dacInputMillivolts = status.dacInputCommandMillivolts;
-      const calibratedOutputMillivolts =
-        status.calibratedOutputMillivolts;
-      const dacInputAvailable = dacInputMillivolts !== null &&
-        Number.isFinite(Number(dacInputMillivolts));
-      const calibratedOutputAvailable =
-        calibratedOutputMillivolts !== null &&
-        Number.isFinite(Number(calibratedOutputMillivolts));
       $('dacTestStatus').textContent = status.benchTestActive
-        ? `Bench command active · ${voltage === null ? 'target unreported' : `${Math.round(Number(voltage) * 1000)} mV target`}` +
-          `${dacInputAvailable ? ` · DAC input ${Math.round(Number(dacInputMillivolts))} mV` : ''}` +
-          `${calibratedOutputAvailable ? ` · calibrated output estimate ${Number(calibratedOutputMillivolts).toFixed(1)} mV` : ''}`
+        ? `Bench command active · ${voltage === null ? 'command unreported' : `${Math.round(Number(voltage) * 1000)} mV commanded`}`
         : status.dacConnected
           ? 'DAC connected · no active bench command'
           : 'DAC connection not confirmed';
@@ -664,11 +615,8 @@
           body: JSON.stringify({ voltage: targetMillivolts / 1000 })
         });
         updateDacTestStatus(status);
-        const calibratedInput = Number(status.dacInputCommandMillivolts);
-        const calibratedOutput =
-          Number(status.calibratedOutputMillivolts);
         $('dacTestMessage').textContent =
-          `Target ${targetMillivolts} mV accepted; DAC input command ${Number.isFinite(calibratedInput) ? `${Math.round(calibratedInput)} mV` : 'unreported'}; calibrated output estimate ${Number.isFinite(calibratedOutput) ? `${calibratedOutput.toFixed(1)} mV` : 'unreported'}. Verify VOUT0 with a multimeter; the ESP32 cannot measure it.`;
+          `DAC command ${targetMillivolts} mV accepted without output calibration. Verify VOUT0 with a multimeter; the ESP32 cannot measure it.`;
       } catch (error) {
         $('dacTestMessage').textContent =
           `Could not set DAC output: ${error.message}`;
@@ -1129,7 +1077,6 @@
         return;
       }
       if (!data.adsAvailable || !data.liftValid || !data.dragValid) {
-        cancelRealtimeAverageCapture('Capture cancelled because ADS1115 readings are unavailable.');
         latestRealtimeData = null;
         renderRealtimeCalibratedForce();
         $('realtimeStatus').textContent = data.adsAvailable
@@ -1147,7 +1094,6 @@
       const liftCounts = Number(data.liftRaw);
       const dragCounts = Number(data.dragRaw);
       if (![liftVolts, dragVolts, liftCounts, dragCounts].every(Number.isFinite)) {
-        cancelRealtimeAverageCapture('Capture cancelled because a sensor reading was invalid.');
         latestRealtimeData = null;
         renderRealtimeCalibratedForce();
         $('realtimeDataStatus').textContent = 'The live sensor readings are invalid.';
@@ -1169,181 +1115,9 @@
         lastRealtimeSequence = data.sequence;
         const time = Date.now();
         realtimeSamples.push({ time, lift: liftVolts * 1000, drag: dragVolts * 1000 });
-        if (realtimeAverageCapture &&
-            time >= realtimeAverageCapture.startedAt &&
-            time <= realtimeAverageCapture.endsAt) {
-          const capture = realtimeAverageCapture;
-          capture.liftVoltsSum += liftVolts;
-          capture.dragVoltsSum += dragVolts;
-          capture.liftCountsSum += liftCounts;
-          capture.dragCountsSum += dragCounts;
-          capture.count++;
-          if (capture.firstSampleAt === null) capture.firstSampleAt = time;
-          capture.lastSampleAt = time;
-          if (data.calibrationTeam === ($('team').value || '') &&
-              data.calibrationObject === $('object').value) {
-            addRealtimeCaptureValue(
-              capture, 'liftAmplifierInput', data.liftAmplifierInputVolts);
-            addRealtimeCaptureValue(
-              capture, 'dragAmplifierInput', data.dragAmplifierInputVolts);
-            addRealtimeCaptureValue(
-              capture, 'liftForceNewtons', data.liftForceNewtons);
-            addRealtimeCaptureValue(
-              capture, 'dragForceNewtons', data.dragForceNewtons);
-          }
-        }
       }
       trimRealtimeSamples(Date.now());
       drawRealtimeChart();
-    }
-
-    function captureRealtimeAverage() {
-      if (realtimeAverageCapture) return;
-      if (!realtimeActive || !realtimeSocket ||
-          realtimeSocket.readyState !== WebSocket.OPEN) {
-        $('realtimeAverageStatus').textContent =
-          'Connect to live ADS1115 readings before capturing an average.';
-        return;
-      }
-
-      const startedAt = Date.now();
-      realtimeAverageCapture = {
-        startedAt,
-        endsAt: startedAt + 10000,
-        liftVoltsSum: 0,
-        dragVoltsSum: 0,
-        liftCountsSum: 0,
-        dragCountsSum: 0,
-        count: 0,
-        liftAmplifierInputSum: 0,
-        liftAmplifierInputCount: 0,
-        dragAmplifierInputSum: 0,
-        dragAmplifierInputCount: 0,
-        liftForceNewtonsSum: 0,
-        liftForceNewtonsCount: 0,
-        dragForceNewtonsSum: 0,
-        dragForceNewtonsCount: 0,
-        firstSampleAt: null,
-        lastSampleAt: null
-      };
-      sendRealtimeCalibrationPreference();
-      $('realtimeLiftAverage').textContent = 'Capturing…';
-      $('realtimeDragAverage').textContent = 'Capturing…';
-      $('realtimeLiftAmplifierCaptureAverage').textContent = 'Capturing…';
-      $('realtimeDragAmplifierCaptureAverage').textContent = 'Capturing…';
-      $('realtimeLiftForceCaptureAverage').textContent = 'Capturing…';
-      $('realtimeDragForceCaptureAverage').textContent = 'Capturing…';
-      $('realtimeLiftAverageCounts').textContent = '—';
-      $('realtimeDragAverageCounts').textContent = '—';
-      $('realtimeLiftAmplifierCaptureCount').textContent = '—';
-      $('realtimeDragAmplifierCaptureCount').textContent = '—';
-      $('realtimeLiftForceCaptureCount').textContent = '—';
-      $('realtimeDragForceCaptureCount').textContent = '—';
-      $('realtimeAverageBtn').disabled = true;
-      $('realtimeAverageBtn').textContent = 'Averaging…';
-      $('realtimeAverageStatus').textContent = 'Collecting live readings for 10 seconds…';
-      clearTimeout(realtimeAverageTimer);
-      realtimeAverageTimer = setTimeout(
-        () => finishRealtimeAverage(realtimeAverageCapture), 10000
-      );
-    }
-
-    function addRealtimeCaptureValue(capture, name, value) {
-      if (value === null || value === undefined ||
-          !Number.isFinite(Number(value))) return;
-      capture[`${name}Sum`] += Number(value);
-      capture[`${name}Count`]++;
-    }
-
-    function finishRealtimeAverage(capture) {
-      if (!capture || capture !== realtimeAverageCapture) return;
-      realtimeAverageCapture = null;
-      realtimeAverageTimer = null;
-      sendRealtimeCalibrationPreference();
-      $('realtimeAverageBtn').disabled = false;
-      $('realtimeAverageBtn').textContent = 'Capture 10-second average';
-
-      if (capture.count < 20 ||
-          capture.firstSampleAt === null ||
-          capture.lastSampleAt - capture.firstSampleAt < 9000) {
-        $('realtimeLiftAverage').textContent = '—';
-        $('realtimeDragAverage').textContent = '—';
-        $('realtimeLiftAmplifierCaptureAverage').textContent = '—';
-        $('realtimeDragAmplifierCaptureAverage').textContent = '—';
-        $('realtimeLiftForceCaptureAverage').textContent = '—';
-        $('realtimeDragForceCaptureAverage').textContent = '—';
-        $('realtimeLiftAverageCounts').textContent = '—';
-        $('realtimeDragAverageCounts').textContent = '—';
-        $('realtimeLiftAmplifierCaptureCount').textContent = '—';
-        $('realtimeDragAmplifierCaptureCount').textContent = '—';
-        $('realtimeLiftForceCaptureCount').textContent = '—';
-        $('realtimeDragForceCaptureCount').textContent = '—';
-        $('realtimeAverageStatus').textContent =
-          'Not enough continuous readings for a reliable average. Check the sensor connection and try again.';
-        return;
-      }
-
-      $('realtimeLiftAverage').textContent =
-        `${(capture.liftVoltsSum / capture.count * 1000).toFixed(3)} mV`;
-      $('realtimeDragAverage').textContent =
-        `${(capture.dragVoltsSum / capture.count * 1000).toFixed(3)} mV`;
-      $('realtimeLiftAverageCounts').textContent =
-        (capture.liftCountsSum / capture.count).toFixed(1);
-      $('realtimeDragAverageCounts').textContent =
-        (capture.dragCountsSum / capture.count).toFixed(1);
-      $('realtimeLiftAmplifierCaptureAverage').textContent =
-        capture.liftAmplifierInputCount > 0
-          ? `${(capture.liftAmplifierInputSum /
-              capture.liftAmplifierInputCount * 1000).toFixed(3)} mV`
-          : 'NaN mV';
-      $('realtimeDragAmplifierCaptureAverage').textContent =
-        capture.dragAmplifierInputCount > 0
-          ? `${(capture.dragAmplifierInputSum /
-              capture.dragAmplifierInputCount * 1000).toFixed(3)} mV`
-          : 'NaN mV';
-      $('realtimeLiftForceCaptureAverage').textContent =
-        capture.liftForceNewtonsCount > 0
-          ? `${(capture.liftForceNewtonsSum /
-              capture.liftForceNewtonsCount * 101.9716).toFixed(3)} gf`
-          : 'NaN gf';
-      $('realtimeDragForceCaptureAverage').textContent =
-        capture.dragForceNewtonsCount > 0
-          ? `${(capture.dragForceNewtonsSum /
-              capture.dragForceNewtonsCount * 101.9716).toFixed(3)} gf`
-          : 'NaN gf';
-      $('realtimeLiftAmplifierCaptureCount').textContent =
-        String(capture.liftAmplifierInputCount);
-      $('realtimeDragAmplifierCaptureCount').textContent =
-        String(capture.dragAmplifierInputCount);
-      $('realtimeLiftForceCaptureCount').textContent =
-        String(capture.liftForceNewtonsCount);
-      $('realtimeDragForceCaptureCount').textContent =
-        String(capture.dragForceNewtonsCount);
-      $('realtimeAverageStatus').textContent =
-        `Average of ${capture.count} paired readings collected over 10 seconds.`;
-    }
-
-    function cancelRealtimeAverageCapture(message) {
-      if (!realtimeAverageCapture) return;
-      clearTimeout(realtimeAverageTimer);
-      realtimeAverageTimer = null;
-      realtimeAverageCapture = null;
-      sendRealtimeCalibrationPreference();
-      $('realtimeAverageBtn').disabled = false;
-      $('realtimeAverageBtn').textContent = 'Capture 10-second average';
-      $('realtimeLiftAverage').textContent = '—';
-      $('realtimeDragAverage').textContent = '—';
-      $('realtimeLiftAmplifierCaptureAverage').textContent = '—';
-      $('realtimeDragAmplifierCaptureAverage').textContent = '—';
-      $('realtimeLiftForceCaptureAverage').textContent = '—';
-      $('realtimeDragForceCaptureAverage').textContent = '—';
-      $('realtimeLiftAverageCounts').textContent = '—';
-      $('realtimeDragAverageCounts').textContent = '—';
-      $('realtimeLiftAmplifierCaptureCount').textContent = '—';
-      $('realtimeDragAmplifierCaptureCount').textContent = '—';
-      $('realtimeLiftForceCaptureCount').textContent = '—';
-      $('realtimeDragForceCaptureCount').textContent = '—';
-      $('realtimeAverageStatus').textContent = message;
     }
 
     function connectRealtimeSocket() {
@@ -1379,13 +1153,11 @@
       });
       socket.addEventListener('error', () => {
         if (realtimeSocket !== socket) return;
-        cancelRealtimeAverageCapture('Capture cancelled because the WebSocket disconnected.');
         $('realtimeStatus').textContent = 'Measurement WebSocket reconnecting…';
       });
       socket.addEventListener('close', () => {
         if (realtimeSocket !== socket) return;
         realtimeSocket = null;
-        cancelRealtimeAverageCapture('Capture cancelled because the WebSocket disconnected.');
         if (!realtimeSocketWanted) return;
         $('realtimeStatus').textContent = 'Measurement WebSocket reconnecting…';
         scheduleRealtimeReconnect();
@@ -1402,7 +1174,6 @@
       realtimeSocketWanted = false;
       clearTimeout(realtimeReconnectTimer);
       realtimeReconnectTimer = null;
-      cancelRealtimeAverageCapture('Capture cancelled because live measurements stopped.');
       const socket = realtimeSocket;
       realtimeSocket = null;
       if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
@@ -1591,8 +1362,7 @@
       realtimeSocket.send(JSON.stringify({
         team: $('team').value,
         object: $('object').value,
-        showCalibratedForce: $('realtimeShowForce').checked,
-        captureCalibratedAverage: Boolean(realtimeAverageCapture)
+        showCalibratedForce: $('realtimeShowForce').checked
       }));
     }
 

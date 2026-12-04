@@ -30,7 +30,7 @@ constexpr size_t SpeedRpmDataCount =
 portMUX_TYPE controlMux = portMUX_INITIALIZER_UNLOCKED;
 WindTunnelControlStatus controlStatus = {
     25.0f, NAN, NAN, 0, false, false,
-    false, false, false, false, false, false, false, NAN, NAN, NAN};
+    false, false, false, false, false, false, false, NAN};
 uint32_t controlStartedAt = 0;
 SemaphoreHandle_t dacMutex = nullptr;
 TwoWire dacWire(1);
@@ -63,82 +63,7 @@ void invalidateTarget() {
   portEXIT_CRITICAL(&controlMux);
 }
 
-bool outputToDacInputMillivolts(float outputMillivolts,
-                               uint16_t &inputMillivolts) {
-  if (!isfinite(outputMillivolts) || outputMillivolts < 0.0f ||
-      outputMillivolts > Config::DacOutputRangeVolts * 1000.0f) {
-    return false;
-  }
-  if (outputMillivolts <= DacCalibration::TransferData[0].outputMillivolts) {
-    inputMillivolts = 0;
-    return true;
-  }
-
-  for (size_t i = 1; i < DacCalibration::TransferDataCount; ++i) {
-    const DacCalibration::TransferPoint &lower =
-        DacCalibration::TransferData[i - 1];
-    const DacCalibration::TransferPoint &upper =
-        DacCalibration::TransferData[i];
-    if (outputMillivolts <= upper.outputMillivolts) {
-      const float outputSpan =
-          upper.outputMillivolts - lower.outputMillivolts;
-      if (outputSpan <= 0.0f) return false;
-      const float fraction =
-          (outputMillivolts - lower.outputMillivolts) / outputSpan;
-      const float calibratedInput =
-          lower.inputMillivolts +
-          fraction * (upper.inputMillivolts - lower.inputMillivolts);
-      if (!isfinite(calibratedInput) || calibratedInput < 0.0f ||
-          calibratedInput > Config::DacOutputRangeVolts * 1000.0f) {
-        return false;
-      }
-      inputMillivolts =
-          static_cast<uint16_t>(lroundf(calibratedInput));
-      return true;
-    }
-  }
-  return false;
-}
-
-bool dacInputToOutputMillivolts(float inputMillivolts,
-                                float &outputMillivolts) {
-  if (!isfinite(inputMillivolts) || inputMillivolts < 0.0f ||
-      inputMillivolts > Config::DacOutputRangeVolts * 1000.0f) {
-    return false;
-  }
-  if (inputMillivolts <= DacCalibration::TransferData[0].inputMillivolts) {
-    outputMillivolts = DacCalibration::TransferData[0].outputMillivolts;
-    return true;
-  }
-
-  for (size_t i = 1; i < DacCalibration::TransferDataCount; ++i) {
-    const DacCalibration::TransferPoint &lower =
-        DacCalibration::TransferData[i - 1];
-    const DacCalibration::TransferPoint &upper =
-        DacCalibration::TransferData[i];
-    if (inputMillivolts <= upper.inputMillivolts) {
-      const float inputSpan = upper.inputMillivolts - lower.inputMillivolts;
-      if (inputSpan <= 0.0f) return false;
-      const float fraction =
-          (inputMillivolts - lower.inputMillivolts) / inputSpan;
-      outputMillivolts =
-          lower.outputMillivolts +
-          fraction * (upper.outputMillivolts - lower.outputMillivolts);
-      return isfinite(outputMillivolts);
-    }
-  }
-  return false;
-}
 }  // namespace
-
-bool getDACCalibrationForOutputMillivolts(
-    float targetOutputMillivolts, uint16_t &dacInputCommandMillivolts,
-    float &calibratedOutputMillivolts) {
-  return outputToDacInputMillivolts(targetOutputMillivolts,
-                                    dacInputCommandMillivolts) &&
-         dacInputToOutputMillivolts(dacInputCommandMillivolts,
-                                    calibratedOutputMillivolts);
-}
 
 bool initializeDAC() {
   if (dacMutex == nullptr || xSemaphoreTake(dacMutex, portMAX_DELAY) != pdTRUE) {
@@ -208,18 +133,10 @@ bool setDACVoltage(float voltage) {
     return false;
   }
 
-  const uint16_t requestedOutputMillivolts =
+  const uint16_t millivolts =
       static_cast<uint16_t>(lroundf(voltage * 1000.0f));
-  uint16_t dacInputMillivolts = 0;
-  float calibratedOutputMillivolts = NAN;
-  if (!getDACCalibrationForOutputMillivolts(
-          requestedOutputMillivolts, dacInputMillivolts,
-          calibratedOutputMillivolts)) {
-    xSemaphoreGive(dacMutex);
-    return false;
-  }
   // The GP8403 library converts millivolts to its 12-bit code for the selected range.
-  dac.setDACOutVoltage(dacInputMillivolts, Config::DacOutputChannel);
+  dac.setDACOutVoltage(millivolts, Config::DacOutputChannel);
 
   // The library setter returns void, so this confirms bus presence, not output voltage.
   dacWire.beginTransmission(Config::DacI2cAddress);
@@ -229,11 +146,7 @@ bool setDACVoltage(float voltage) {
   controlStatus.commandAccepted = connected;
   controlStatus.outputVoltageVerified = false;
   if (connected) {
-    controlStatus.commandedDacVoltage =
-        requestedOutputMillivolts / 1000.0f;
-    controlStatus.dacInputCommandMillivolts = dacInputMillivolts;
-    controlStatus.calibratedOutputMillivolts =
-        calibratedOutputMillivolts;
+    controlStatus.commandedDacVoltage = millivolts / 1000.0f;
   }
   portEXIT_CRITICAL(&controlMux);
   xSemaphoreGive(dacMutex);
@@ -427,8 +340,6 @@ void initializeWindTunnelControl() {
   controlStatus.outputVoltageVerified = false;
   controlStatus.benchTestActive = false;
   controlStatus.commandedDacVoltage = NAN;
-  controlStatus.dacInputCommandMillivolts = NAN;
-  controlStatus.calibratedOutputMillivolts = NAN;
   controlStartedAt = 0;
   portEXIT_CRITICAL(&controlMux);
 

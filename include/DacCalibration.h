@@ -14,11 +14,6 @@ struct SpeedVoltagePoint {
   float voltage;
 };
 
-struct TransferPoint {
-  float inputMillivolts;
-  float outputMillivolts;
-};
-
 constexpr RpmVoltagePoint RpmVoltageData[] = {
     {329.0f, 1.05f},  {347.0f, 1.1f},   {496.0f, 1.5f},
     {677.0f, 2.0f},   {858.0f, 2.5f},   {1039.0f, 3.0f},
@@ -41,17 +36,5 @@ constexpr SpeedVoltagePoint SpeedVoltageData[] = {
 
 constexpr size_t SpeedVoltageDataCount =
     sizeof(SpeedVoltageData) / sizeof(SpeedVoltageData[0]);
-
-constexpr TransferPoint TransferData[] = {
-    {0.0f, 3.2f},     {100.0f, 99.2f},    {200.0f, 200.0f},
-    {300.0f, 298.7f}, {400.0f, 398.4f},   {500.0f, 499.0f},
-    {1000.0f, 999.9f}, {1500.0f, 1506.0f}, {2000.0f, 2006.0f},
-    {2500.0f, 2504.3f}, {3000.0f, 3013.7f}, {5000.0f, 5021.4f},
-    {10000.0f, 10004.0f},
-};
-
-constexpr size_t TransferDataCount =
-    sizeof(TransferData) / sizeof(TransferData[0]);
-constexpr unsigned TransferDataVersion = 1;
 
 }  // namespace DacCalibration
