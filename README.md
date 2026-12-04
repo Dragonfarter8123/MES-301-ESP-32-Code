@@ -127,19 +127,19 @@ teams and calibration records; preserve those values before using `uploadfs`.
 
 ## Acquisition filtering and steady-state detection
 
-The ADS1115 is configured for its 860 samples/second conversion rate, and the
+The ADS1115 is configured for 128 conversions/second, and the
 firmware no longer inserts a 20 ms pause between channel pairs. Because the
 ADS1115 converts one mux input at a time, reading both lift and drag
-sequentially shares that conversion budget (about 430 conversions/second per
-channel at the chip's nominal maximum, before firmware and I2C overhead).
-Actual throughput should be measured on the installed hardware.
+sequentially shares that conversion budget, allowing about 64 samples/second
+per channel before firmware and I2C overhead. Actual throughput should be
+measured on the installed hardware.
 
 Each channel uses a sliding 64-sample DFT low-pass reconstruction that keeps
 DC and the first non-DC frequency bin, suppressing higher-frequency content
-before calibration and test logging. With two channels this bin is about
-6.7 Hz at the nominal per-channel rate; its effective cutoff depends on
-actual ADC throughput. The user-configured test logging rate (up to 50 Hz)
-is separate from the ADC conversion rate.
+before calibration and test logging. At the nominal per-channel rate, this
+bin is about 1 Hz; its effective cutoff depends on actual ADC throughput. The
+user-configured test logging rate (up to 50 Hz) is separate from the ADC
+conversion rate.
 
 For each test speed, the firmware fills the configured moving-average window
 with calibrated force samples. It then compares each sliding sub-window

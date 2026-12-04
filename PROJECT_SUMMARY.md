@@ -91,7 +91,8 @@ calibration while preserving the original Standard calibration path.
 
 - **Acquisition:** ADS1115 address `0x48` reads lift single-ended on A3 and
   drag single-ended on A0, using `GAIN_EIGHT` (±0.512 V conversion range) and
-  an 860 SPS converter setting. Inputs are filtered with a 64-sample DFT
+  a 128 SPS converter setting, allowing about 64 samples/second per channel
+  before firmware and I2C overhead. Inputs are filtered with a 64-sample DFT
   retaining DC and the first frequency bin. Test logging is configurable up
   to 50 Hz.
 - **Calibration:** Standard mode maps measured amplifier-output voltage to
