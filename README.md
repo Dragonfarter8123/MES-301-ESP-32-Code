@@ -62,10 +62,12 @@ supports two methods:
   known load. A single curve converts system output voltage directly to force.
   Existing saved calibration data remains in this mode.
 - **Load cell + amplifier curves:** Enter the load-cell voltage measured
-  before amplification at each known load. The saved lift/drag amplifier
-  curves map amplifier input voltage to ADC output voltage; measurement
-  reverses that mapping first, then applies the team/object load-cell curve to
-  calculate force.
+  before amplification at each known load in millivolts (mV). The saved
+  lift/drag amplifier curves map amplifier input voltage to ADC output
+  voltage; measurement reverses that mapping first, then applies the
+  team/object load-cell curve to calculate force. Pre-amplifier calibration
+  values are stored internally as volts; the calibration table and its CSV
+  export display them as millivolts.
 
 Select a team and object, then enter a known weight range that brackets zero.
 Voltages must be strictly monotonic for each sensor. With three or more
@@ -113,7 +115,7 @@ Calibration entry rows are added as each weight and both sensor voltages are
 filled; weights must remain increasing and include zero. In Standard mode,
 select a row and capture a one-second average of distinct live ADS1115 readings
 to fill its lift and drag voltages. Cascaded mode uses manually entered
-pre-amplifier load-cell voltages.
+pre-amplifier load-cell voltages in millivolts (mV).
 The Calibration page can also download the selected team's current
 test-object calibration as a CSV file, or export/import a JSON backup of all
 team and amplifier calibration data. The amplifier curves and offset are

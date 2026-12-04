@@ -1699,13 +1699,13 @@
     function updateCalibrationModeUI() {
       const cascaded = currentCalibrationMode === 'cascaded';
       $('calibrationInstructions').textContent = cascaded
-        ? 'Enter the load-cell voltage before amplification for each known weight. During measurement, the saved amplifier curve converts ADS1115 output voltage back to amplifier input voltage; the team/object load-cell curve then converts that voltage to force.'
+        ? 'Enter the load-cell voltage before amplification in millivolts for each known weight. During measurement, the saved amplifier curve converts ADS1115 output voltage back to amplifier input voltage; the team/object load-cell curve then converts that voltage to force.'
         : 'Enter the ADS1115-measured amplifier output voltage for each known weight. This single curve calibrates the complete load-cell and amplifier system directly to force.';
       $('calibrationLiftHeader').textContent = cascaded
-        ? 'Lift pre-amplifier input (V)'
+        ? 'Lift pre-amplifier input (mV)'
         : 'Lift ADC output (V)';
       $('calibrationDragHeader').textContent = cascaded
-        ? 'Drag pre-amplifier input (V)'
+        ? 'Drag pre-amplifier input (mV)'
         : 'Drag ADC output (V)';
       $('standardCaptureControls').hidden = cascaded;
       updateCalibrationCaptureEntries();
@@ -1834,7 +1834,7 @@
         const weight = fields[0].value.trim() || `row ${index + 1}`;
         fields[0].setAttribute('aria-label', `Known weight for entry ${index + 1}`);
         const voltageKind = currentCalibrationMode === 'cascaded'
-          ? 'pre-amplifier input'
+          ? 'pre-amplifier input in mV'
           : 'ADC output';
         fields[1].setAttribute('aria-label', `Lift ${voltageKind} at ${weight}${weight.includes('row') ? '' : ' g'}`);
         fields[2].setAttribute('aria-label', `Drag ${voltageKind} at ${weight}${weight.includes('row') ? '' : ' g'}`);
@@ -1848,10 +1848,12 @@
 
     function appendCalibrationRow(point) {
       const row = document.createElement('tr');
+      const voltageDisplayScale =
+        currentCalibrationMode === 'cascaded' ? 1000 : 1;
       const values = [
         point ? String(point.weightGrams) : '',
-        point ? String(point.liftVolts) : '',
-        point ? String(point.dragVolts) : ''
+        point ? String(point.liftVolts * voltageDisplayScale) : '',
+        point ? String(point.dragVolts * voltageDisplayScale) : ''
       ];
       const fields = ['weight', 'liftVolts', 'dragVolts'];
       values.forEach((value, index) => {
@@ -2088,10 +2090,12 @@
             `Complete or remove calibration entry ${index + 1} before saving.`;
           return;
         }
+        const voltageStorageScale =
+          currentCalibrationMode === 'cascaded' ? 0.001 : 1;
         points.push({
           weightGrams: Number(values[0]),
-          liftVolts: Number(values[1]),
-          dragVolts: Number(values[2])
+          liftVolts: Number(values[1]) * voltageStorageScale,
+          dragVolts: Number(values[2]) * voltageStorageScale
         });
       }
       if (points.length < 2) {
@@ -2254,16 +2258,16 @@
             'test_object',
             'calibration_mode',
             'weight_grams',
-            result.mode === 'cascaded' ? 'lift_preamp_input_volts' : 'lift_adc_output_volts',
-            result.mode === 'cascaded' ? 'drag_preamp_input_volts' : 'drag_adc_output_volts'
+            result.mode === 'cascaded' ? 'lift_preamp_input_millivolts' : 'lift_adc_output_volts',
+            result.mode === 'cascaded' ? 'drag_preamp_input_millivolts' : 'drag_adc_output_volts'
           ],
           ...result.points.map(point => [
             result.team || '',
             result.object || object,
             result.mode || 'standard',
             point.weightGrams,
-            point.liftVolts,
-            point.dragVolts
+            result.mode === 'cascaded' ? point.liftVolts * 1000 : point.liftVolts,
+            result.mode === 'cascaded' ? point.dragVolts * 1000 : point.dragVolts
           ])
         ];
         const csv = rows

@@ -59,7 +59,8 @@ The calibration table begins with one entry and adds the next after its weight
 and both voltage values are filled. In Standard mode, an operator can select an
 entry and populate its voltages with a one-second average of distinct live
 ADS1115 readings. Cascaded mode continues to accept the load-cell input
-voltages measured before amplification.
+voltages measured before amplification in millivolts (mV) in the dashboard.
+The firmware/API still store those values internally as volts.
 
 Calibration now has two selectable methods per team and test object. Standard
 mode uses one combined curve from ADS1115 amplifier-output voltage directly
