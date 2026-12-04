@@ -33,10 +33,6 @@ struct TestSettings {
   uint16_t movingAverageWindowMs = Config::DefaultMovingAverageWindowMs;
   uint32_t steadyStateHoldSeconds = Config::DefaultSteadyStateHoldSeconds;
   uint16_t sampleRateHz = 20;
-  float liftAmplifierGain = NAN;
-  float liftAmplifierOffset = NAN;
-  float dragAmplifierGain = NAN;
-  float dragAmplifierOffset = NAN;
   String team;
   String airfoil = "NACA 4424";
   String calibrationMode = "standard";
@@ -94,6 +90,14 @@ constexpr size_t MaxTeams = 20;
 constexpr size_t MaxTeamNameLength = 32;
 constexpr size_t MaxCalibrationPoints = 51;
 constexpr size_t MaxMovingAverageSamples = 500;
+constexpr size_t MaxCalibrationBackupBytes = 262144;
+
+struct CalibrationImportRequestBody {
+  size_t total;
+  size_t received;
+  uint8_t *data;
+};
+
 constexpr char StationDataPath[] = "/station.json";
 constexpr char AmplifierCalibrationPath[] = "/amplifier_calibration.json";
 constexpr uint32_t DisplayRefreshIntervalMs = 5000U;
@@ -107,6 +111,7 @@ TestSettings settings;
 std::vector<TeamRecord> teams;
 std::vector<AmplifierCalibration::Point> liftAmplifierCalibration;
 std::vector<AmplifierCalibration::Point> dragAmplifierCalibration;
+float amplifierInputOffsetVolts = 0.0f;
 String currentTeam;
 std::vector<TestSample> testSamples;
 bool testSamplesTruncated = false;
@@ -137,6 +142,7 @@ float dragStabilitySum = 0.0f;
 uint32_t steadyStateStartedAt = 0;
 bool steadyStateTimerRunning = false;
 bool steadyStateAchieved = false;
+bool testCompleted = false;
 constexpr uint8_t MaxMeasurementBatchSize = 10;
 constexpr uint32_t MeasurementBatchIntervalMs = 250;
 
@@ -175,13 +181,50 @@ bool updateSteadyState(float lift, float drag, const TestSettings &current,
 
   if (stabilityCount < windowSamples) {
     steadyStateTimerRunning = false;
+    steadyStateAchieved = false;
     return false;
   }
   const float liftAverage = liftStabilitySum / stabilityCount;
   const float dragAverage = dragStabilitySum / stabilityCount;
-  const bool withinError =
-      fabsf(lift - liftAverage) <= current.steadyStateErrorNewtons &&
-      fabsf(drag - dragAverage) <= current.steadyStateErrorNewtons;
+  const uint32_t subWindowMs =
+      current.movingAverageWindowMs <=
+              Config::DefaultSteadyStateSubWindowMs
+          ? max(1U, current.movingAverageWindowMs / 5U)
+          : Config::DefaultSteadyStateSubWindowMs;
+  const size_t subWindowSamples = min(
+      windowSamples,
+      max(static_cast<size_t>(1),
+          (static_cast<size_t>(subWindowMs) * current.sampleRateHz + 999) /
+              1000));
+  float liftSubWindowSum = 0.0f;
+  float dragSubWindowSum = 0.0f;
+  for (size_t i = 0; i < subWindowSamples; ++i) {
+    const size_t sampleIndex = (stabilityNext + i) % windowSamples;
+    liftSubWindowSum += liftStabilityValues[sampleIndex];
+    dragSubWindowSum += dragStabilityValues[sampleIndex];
+  }
+  bool withinError = true;
+  const size_t subWindowCount = windowSamples - subWindowSamples + 1;
+  for (size_t offset = 0; offset < subWindowCount; ++offset) {
+    if (fabsf(liftSubWindowSum / subWindowSamples - liftAverage) >
+            current.steadyStateErrorNewtons ||
+        fabsf(dragSubWindowSum / subWindowSamples - dragAverage) >
+            current.steadyStateErrorNewtons) {
+      withinError = false;
+      break;
+    }
+    if (offset + 1 < subWindowCount) {
+      const size_t outgoingIndex = (stabilityNext + offset) % windowSamples;
+      const size_t incomingIndex =
+          (stabilityNext + offset + subWindowSamples) % windowSamples;
+      liftSubWindowSum +=
+          liftStabilityValues[incomingIndex] -
+          liftStabilityValues[outgoingIndex];
+      dragSubWindowSum +=
+          dragStabilityValues[incomingIndex] -
+          dragStabilityValues[outgoingIndex];
+    }
+  }
   if (!withinError) {
     steadyStateTimerRunning = false;
     steadyStateStartedAt = 0;
@@ -195,6 +238,55 @@ bool updateSteadyState(float lift, float drag, const TestSettings &current,
   steadyStateAchieved =
       now - steadyStateStartedAt >= current.steadyStateHoldSeconds * 1000U;
   return steadyStateAchieved;
+}
+
+uint32_t totalTestSteps(const TestSettings &current) {
+  if (current.speedIncrementMph <= 0.0f) return 0;
+  return static_cast<uint32_t>(
+             roundf(fabsf(current.endSpeedMph - current.startSpeedMph) /
+                    current.speedIncrementMph)) +
+         1U;
+}
+
+uint32_t currentTestStep(const TestSettings &current) {
+  if (current.speedIncrementMph <= 0.0f) return 0;
+  return static_cast<uint32_t>(
+             roundf(fabsf(current.setpointMph - current.startSpeedMph) /
+                    current.speedIncrementMph)) +
+         1U;
+}
+
+void addTestProgress(JsonDocument &response, const TestSettings &current,
+                     bool running, bool hasData, bool completed) {
+  response["running"] = running;
+  response["setpoint"] = current.setpointMph;
+  response["startSpeed"] = current.startSpeedMph;
+  response["endSpeed"] = current.endSpeedMph;
+  response["speedIncrement"] = current.speedIncrementMph;
+  response["testStepIndex"] = currentTestStep(current);
+  response["totalTestSteps"] = totalTestSteps(current);
+  response["testHasData"] = hasData || running;
+  response["testCompleted"] = completed;
+}
+
+enum class AdvanceResult { Advanced, Finished, Failed };
+
+AdvanceResult advanceTestSpeed(const char **error) {
+  const float direction =
+      settings.endSpeedMph >= settings.startSpeedMph ? 1.0f : -1.0f;
+  const float nextSpeed =
+      settings.setpointMph + direction * settings.speedIncrementMph;
+  const bool withinSweep =
+      direction > 0.0f ? nextSpeed <= settings.endSpeedMph + 0.001f
+                       : nextSpeed >= settings.endSpeedMph - 0.001f;
+  if (!withinSweep) return AdvanceResult::Finished;
+  if (!updateWindTunnelTargetSpeedDuringTest(nextSpeed, error)) {
+    return AdvanceResult::Failed;
+  }
+  settings.setpointMph = nextSpeed;
+  speedStepStartedAt = millis();
+  resetSteadyStateTracking();
+  return AdvanceResult::Advanced;
 }
 
 TeamRecord *findTeam(const String &name) {
@@ -436,8 +528,10 @@ void loadStationData() {
 
 bool writeAmplifierCalibration(
     const std::vector<AmplifierCalibration::Point> &liftPoints,
-    const std::vector<AmplifierCalibration::Point> &dragPoints) {
+    const std::vector<AmplifierCalibration::Point> &dragPoints,
+    float inputOffsetVolts) {
   JsonDocument document;
+  document["inputOffsetVolts"] = inputOffsetVolts;
   JsonArray lift = document["lift"].to<JsonArray>();
   JsonArray drag = document["drag"].to<JsonArray>();
   for (const AmplifierCalibration::Point &point : liftPoints) {
@@ -506,6 +600,8 @@ void loadAmplifierCalibration() {
 
   std::vector<AmplifierCalibration::Point> liftPoints;
   std::vector<AmplifierCalibration::Point> dragPoints;
+  const float inputOffsetVolts =
+      document["inputOffsetVolts"] | 0.0f;
   for (JsonObjectConst item : document["lift"].as<JsonArrayConst>()) {
     liftPoints.push_back({item["inputVolts"] | NAN,
                           item["adcOutputVolts"] | NAN});
@@ -514,15 +610,21 @@ void loadAmplifierCalibration() {
     dragPoints.push_back({item["inputVolts"] | NAN,
                           item["adcOutputVolts"] | NAN});
   }
-  if (liftPoints.size() != AmplifierCalibration::DacCalibrationPointCount ||
-      dragPoints.size() != AmplifierCalibration::DacCalibrationPointCount ||
-      !validAmplifierCalibration(liftPoints.data(), liftPoints.size()) ||
-      !validAmplifierCalibration(dragPoints.data(), dragPoints.size())) {
+  const bool emptyCalibration =
+      liftPoints.empty() && dragPoints.empty();
+  const bool completeCalibration =
+      liftPoints.size() == AmplifierCalibration::DacCalibrationPointCount &&
+      dragPoints.size() == AmplifierCalibration::DacCalibrationPointCount &&
+      validAmplifierCalibration(liftPoints.data(), liftPoints.size()) &&
+      validAmplifierCalibration(dragPoints.data(), dragPoints.size());
+  if ((!emptyCalibration && !completeCalibration) ||
+      !isfinite(inputOffsetVolts) || fabsf(inputOffsetVolts) > 10.0f) {
     Serial.println("ERROR: Saved amplifier calibration points failed validation.");
     return;
   }
   liftAmplifierCalibration = liftPoints;
   dragAmplifierCalibration = dragPoints;
+  amplifierInputOffsetVolts = inputOffsetVolts;
 }
 
 struct CalibrationPolynomial {
@@ -716,6 +818,7 @@ bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
     return false;
   }
   inputVolts = static_cast<float>((adcOutputVolts - offset) / slope);
+  inputVolts += amplifierInputOffsetVolts;
   return isfinite(inputVolts);
 }
 
@@ -919,22 +1022,6 @@ void addTunnelStatus(JsonDocument &response) {
                             : "No physical wind-tunnel command is active; windspeed is shown as the calibrated estimate.";
 }
 
-bool readOptionalFloat(JsonDocument &document, const char *key,
-                      float &result) {
- const JsonVariant value = document[key];
- if (value.isNull()) {
-   result = NAN;
-   return true;
- }
- if (!value.is<const char *>()) {
-   return false;
- }
- const char *text = value.as<const char *>();
- char *end = nullptr;
- result = strtof(text, &end);
- return end != text && *end == '\0' && isfinite(result);
-}
-
 bool validStartSettings(JsonDocument &document, TestSettings &result) {
   const char *team = document["team"] | "";
   const char *airfoil = document["object"] | "";
@@ -950,17 +1037,6 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
   const float steadyStateHoldInput =
       document["steadyStateHoldSeconds"] | NAN;
   const float sampleRateInput = document["sampleRate"] | 0.0f;
-  if (!readOptionalFloat(document, "liftAmplifierGain",
-                         result.liftAmplifierGain) ||
-      !readOptionalFloat(document, "liftAmplifierOffset",
-                         result.liftAmplifierOffset) ||
-      !readOptionalFloat(document, "dragAmplifierGain",
-                         result.dragAmplifierGain) ||
-      !readOptionalFloat(document, "dragAmplifierOffset",
-                         result.dragAmplifierOffset)) {
-    return false;
-  }
-
   if (team[0] == '\0' || strlen(team) > MaxTeamNameLength ||
       !isfinite(startSpeed) || !isfinite(endSpeed) ||
       !isfinite(speedIncrement) || startSpeed < Config::MinTunnelSpeedMph ||
@@ -989,14 +1065,16 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
       strcmp(units, "g") != 0) {
     return false;
   }
-  if (!isfinite(stabilizationInput) || stabilizationInput < 1.0f ||
+  if (!isfinite(stabilizationInput) || stabilizationInput < 0.0f ||
       stabilizationInput > Config::MaxTestDurationSeconds ||
       floorf(stabilizationInput) != stabilizationInput ||
       !isfinite(tunnelSettleInput) || tunnelSettleInput < 0.0f ||
-      tunnelSettleInput > stabilizationInput ||
+      (stabilizationInput > 0.0f &&
+       tunnelSettleInput > stabilizationInput) ||
       floorf(tunnelSettleInput) != tunnelSettleInput ||
-      (roundf(stepCount) + 1.0f) * stabilizationInput >
-          Config::MaxTestDurationSeconds) {
+      (stabilizationInput > 0.0f &&
+       (roundf(stepCount) + 1.0f) * stabilizationInput >
+           Config::MaxTestDurationSeconds)) {
     return false;
   }
   if (!isfinite(steadyErrorInput) || steadyErrorInput <= 0.0f ||
@@ -1006,7 +1084,8 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
       movingAverageWindowInput > 10000.0f ||
       floorf(movingAverageWindowInput) != movingAverageWindowInput ||
       !isfinite(steadyStateHoldInput) || steadyStateHoldInput < 1.0f ||
-      steadyStateHoldInput + tunnelSettleInput > stabilizationInput ||
+      (stabilizationInput > 0.0f &&
+       steadyStateHoldInput + tunnelSettleInput > stabilizationInput) ||
       floorf(steadyStateHoldInput) != steadyStateHoldInput) {
     return false;
   }
@@ -1015,21 +1094,6 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
       floorf(sampleRateInput) != sampleRateInput) {
     return false;
   }
-  if ((isfinite(result.liftAmplifierGain) &&
-       (result.liftAmplifierGain < 1.0f ||
-        result.liftAmplifierGain > 10000.0f)) ||
-      (isfinite(result.dragAmplifierGain) &&
-       (result.dragAmplifierGain < 1.0f ||
-        result.dragAmplifierGain > 10000.0f)) ||
-      (isfinite(result.liftAmplifierOffset) &&
-       (result.liftAmplifierOffset < -10.0f ||
-        result.liftAmplifierOffset > 10.0f)) ||
-      (isfinite(result.dragAmplifierOffset) &&
-       (result.dragAmplifierOffset < -10.0f ||
-        result.dragAmplifierOffset > 10.0f))) {
-    return false;
-  }
-
   result.startSpeedMph = startSpeed;
   result.endSpeedMph = endSpeed;
   result.speedIncrementMph = speedIncrement;
@@ -1081,6 +1145,14 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   }
   requested.calibrationMode =
       calibrationModeForObject(*findTeam(requested.team), requested.airfoil);
+  if (!amplifierCalibrationLoaded(true) ||
+      !amplifierCalibrationLoaded(false)) {
+    unlockState();
+    sendError(
+        request, 409,
+        "Amplifier calibration is required before starting a test. Enable Internal Testing and complete the amplifier calibration sweep.");
+    return;
+  }
 
   const char *controlError = nullptr;
   if (!setWindTunnelTargetSpeed(requested.setpointMph, &controlError) ||
@@ -1097,6 +1169,7 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   testSamplesTruncated = false;
   resetSteadyStateTracking();
   testRunning = true;
+  testCompleted = false;
   testStartedAt = millis();
   speedStepStartedAt = testStartedAt;
   lastSampleAt = testStartedAt - (1000U / settings.sampleRateHz);
@@ -1105,7 +1178,7 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   unlockState();
 
   JsonDocument response;
-  response["running"] = true;
+  addTestProgress(response, settings, true, true, false);
   response["stabilizationSeconds"] = requested.stabilizationSeconds;
   response["tunnelSettleSeconds"] = requested.tunnelSettleSeconds;
   response["setpoint"] = requested.setpointMph;
@@ -1159,17 +1232,64 @@ void handleStop(AsyncWebServerRequest *request) {
     return;
   }
   testRunning = false;
+  testCompleted = false;
+  const TestSettings current = settings;
+  const bool hasData = !testSamples.empty();
   unlockState();
   const char *error = nullptr;
   const bool stopped = stopWindTunnelControl(&error);
 
   JsonDocument response;
-  response["running"] = false;
+  addTestProgress(response, current, false, hasData, false);
   addTunnelStatus(response);
   if (!stopped) {
     response["error"] = error != nullptr ? error : "Tunnel safe-stop failed.";
   }
   sendJson(request, stopped ? 200 : 503, response);
+}
+
+void handleSkipIncrement(AsyncWebServerRequest *request) {
+  if (!lockState()) {
+    sendError(request, 503, "Test state is unavailable");
+    return;
+  }
+  if (!testRunning) {
+    unlockState();
+    sendError(request, 409, "There is no active test increment to skip");
+    return;
+  }
+
+  const char *advanceError = nullptr;
+  const AdvanceResult advance = advanceTestSpeed(&advanceError);
+  if (advance != AdvanceResult::Advanced) {
+    testRunning = false;
+    testCompleted = advance == AdvanceResult::Finished;
+  }
+  const TestSettings current = settings;
+  const bool running = testRunning;
+  const bool completed = testCompleted;
+  const bool hasData = !testSamples.empty();
+  unlockState();
+
+  if (advance != AdvanceResult::Advanced) {
+    const char *stopError = nullptr;
+    if (!stopWindTunnelControl(&stopError)) {
+      sendError(request, 503,
+                stopError != nullptr ? stopError : "Tunnel safe-stop failed.");
+      return;
+    }
+  }
+  if (advance == AdvanceResult::Failed) {
+    sendError(request, 503,
+              advanceError != nullptr
+                  ? advanceError
+                  : "Could not command the next windspeed increment.");
+    return;
+  }
+
+  JsonDocument response;
+  addTestProgress(response, current, running, hasData, completed);
+  sendJson(request, 200, response);
 }
 
 void handleTunnelSetSpeed(AsyncWebServerRequest *request, uint8_t *body,
@@ -1277,6 +1397,8 @@ void handleAmplifierCalibration(AsyncWebServerRequest *request) {
   JsonDocument response;
   response["calibrationLoaded"] =
       amplifierCalibrationLoaded(true) && amplifierCalibrationLoaded(false);
+  response["inputOffsetMillivolts"] =
+      amplifierInputOffsetVolts * 1000.0f;
   response["dividerRatio"] = AmplifierCalibration::DividerRatio;
   response["pointCount"] = AmplifierCalibration::DacCalibrationPointCount;
   response["dacVoltageStep"] =
@@ -1303,6 +1425,58 @@ void handleAmplifierCalibration(AsyncWebServerRequest *request) {
   sendJson(request, 200, response);
 }
 
+void handleSaveAmplifierInputOffset(AsyncWebServerRequest *request,
+                                   uint8_t *body, size_t length,
+                                   size_t index, size_t total) {
+  if (index != 0 || length != total || total > 1024) {
+    sendError(request, 400, "Invalid or oversized request body");
+    return;
+  }
+  JsonDocument document;
+  if (deserializeJson(document, body, length)) {
+    sendError(request, 400, "Request body must be valid JSON");
+    return;
+  }
+  const float offsetMillivolts =
+      document["inputOffsetMillivolts"] | NAN;
+  if (!isfinite(offsetMillivolts) || fabsf(offsetMillivolts) > 10000.0f) {
+    sendError(request, 400,
+              "Amplifier input offset must be between -10000 and 10000 mV.");
+    return;
+  }
+  if (!lockState()) {
+    sendError(request, 503, "Amplifier calibration state is unavailable");
+    return;
+  }
+  if (testRunning || getWindTunnelControlStatus().running) {
+    unlockState();
+    sendError(request, 409,
+              "Stop the active test before changing amplifier calibration.");
+    return;
+  }
+  if (!amplifierCalibrationLoaded(true) ||
+      !amplifierCalibrationLoaded(false)) {
+    unlockState();
+    sendError(request, 409,
+              "Complete amplifier calibration before setting its input offset.");
+    return;
+  }
+  const float offsetVolts = offsetMillivolts / 1000.0f;
+  if (!writeAmplifierCalibration(liftAmplifierCalibration,
+                                 dragAmplifierCalibration, offsetVolts)) {
+    unlockState();
+    sendError(request, 500,
+              "Could not save amplifier input offset to SPIFFS.");
+    return;
+  }
+  amplifierInputOffsetVolts = offsetVolts;
+  unlockState();
+
+  JsonDocument response;
+  response["inputOffsetMillivolts"] = offsetMillivolts;
+  sendJson(request, 200, response);
+}
+
 void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
                                     uint8_t *body, size_t length,
                                     size_t index, size_t total) {
@@ -1319,6 +1493,12 @@ void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
   JsonDocument document;
   if (deserializeJson(document, body, length)) {
     sendError(request, 400, "Request body must be valid JSON");
+    return;
+  }
+  if (!document["inputOffsetMillivolts"].isNull() &&
+      !document["points"].is<JsonArray>()) {
+    // Older dashboards may submit offset-only payloads to this endpoint.
+    handleSaveAmplifierInputOffset(request, body, length, 0, length);
     return;
   }
   JsonArrayConst entries = document["points"].as<JsonArrayConst>();
@@ -1377,7 +1557,8 @@ void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
               "Stop the active test before saving amplifier calibration.");
     return;
   }
-  if (!writeAmplifierCalibration(liftPoints, dragPoints)) {
+  if (!writeAmplifierCalibration(liftPoints, dragPoints,
+                                 amplifierInputOffsetVolts)) {
     unlockState();
     sendError(request, 500, "Could not persist amplifier calibration to SPIFFS.");
     return;
@@ -1450,12 +1631,13 @@ void broadcastRealtimeInputs() {
     forceCalibrationReadyForRealtime =
         forceCalibrationReady(team, calibrationObject);
     forceDisplayRequested = realtimeForceEnabled;
-    calculateCalibratedForce = realtimeForceEnabled;
+    amplifierInputVoltageFromAdc(
+        readings.lift.volts, true, liftAmplifierInputVolts);
+    amplifierInputVoltageFromAdc(
+        readings.drag.volts, false, dragAmplifierInputVolts);
+    calculateCalibratedForce =
+        realtimeForceEnabled && forceCalibrationReadyForRealtime;
     if (calculateCalibratedForce) {
-      amplifierInputVoltageFromAdc(
-          readings.lift.volts, true, liftAmplifierInputVolts);
-      amplifierInputVoltageFromAdc(
-          readings.drag.volts, false, dragAmplifierInputVolts);
       liftForceNewtons = calibratedForceNewtons(
           team, calibrationObject, readings.lift.volts, true);
       dragForceNewtons = calibratedForceNewtons(
@@ -1467,6 +1649,16 @@ void broadcastRealtimeInputs() {
   response["calibrationObject"] = calibrationObject;
   response["forceCalibrationReady"] = forceCalibrationReadyForRealtime;
   response["calibratedForceRequested"] = forceDisplayRequested;
+  if (isfinite(liftAmplifierInputVolts)) {
+    response["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
+  } else {
+    response["liftAmplifierInputVolts"] = nullptr;
+  }
+  if (isfinite(dragAmplifierInputVolts)) {
+    response["dragAmplifierInputVolts"] = dragAmplifierInputVolts;
+  } else {
+    response["dragAmplifierInputVolts"] = nullptr;
+  }
   if (calculateCalibratedForce) {
     if (isfinite(liftForceNewtons)) {
       response["liftForceNewtons"] = liftForceNewtons;
@@ -1477,16 +1669,6 @@ void broadcastRealtimeInputs() {
       response["dragForceNewtons"] = dragForceNewtons;
     } else {
       response["dragForceNewtons"] = nullptr;
-    }
-    if (isfinite(liftAmplifierInputVolts)) {
-      response["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
-    } else {
-      response["liftAmplifierInputVolts"] = nullptr;
-    }
-    if (isfinite(dragAmplifierInputVolts)) {
-      response["dragAmplifierInputVolts"] = dragAmplifierInputVolts;
-    } else {
-      response["dragAmplifierInputVolts"] = nullptr;
     }
   }
 
@@ -1783,6 +1965,347 @@ void handleSelectTeam(AsyncWebServerRequest *request, uint8_t *body,
   sendJson(request, 200, response);
 }
 
+void handleCalibrationDataExport(AsyncWebServerRequest *request) {
+  if (!lockState()) {
+    sendError(request, 503, "Calibration data is unavailable");
+    return;
+  }
+  JsonDocument response;
+  response["schemaVersion"] = 1;
+  response["currentTeam"] = currentTeam;
+  JsonArray teamArray = response["teams"].to<JsonArray>();
+  const char *objects[] = {"NACA 4424", "NACA 6412"};
+  for (const TeamRecord &team : teams) {
+    JsonObject teamItem = teamArray.add<JsonObject>();
+    teamItem["name"] = team.name;
+    JsonArray calibrations = teamItem["calibrations"].to<JsonArray>();
+    for (const char *objectName : objects) {
+      const String object(objectName);
+      JsonObject calibration = calibrations.add<JsonObject>();
+      calibration["object"] = object;
+      calibration["mode"] = calibrationModeForObject(team, object);
+      JsonArray points = calibration["points"].to<JsonArray>();
+      const std::vector<CalibrationPoint> *entries =
+          calibrationForObject(team, object);
+      for (const CalibrationPoint &point : *entries) {
+        JsonObject item = points.add<JsonObject>();
+        item["weightGrams"] = point.weightGrams;
+        item["liftVolts"] = point.liftVolts;
+        item["dragVolts"] = point.dragVolts;
+      }
+    }
+  }
+  JsonObject amplifier = response["amplifierCalibration"].to<JsonObject>();
+  amplifier["inputOffsetMillivolts"] =
+      amplifierInputOffsetVolts * 1000.0f;
+  JsonArray lift = amplifier["lift"].to<JsonArray>();
+  JsonArray drag = amplifier["drag"].to<JsonArray>();
+  for (const AmplifierCalibration::Point &point : liftAmplifierCalibration) {
+    JsonObject item = lift.add<JsonObject>();
+    item["inputVolts"] = point.inputVolts;
+    item["adcOutputVolts"] = point.adcOutputVolts;
+  }
+  for (const AmplifierCalibration::Point &point : dragAmplifierCalibration) {
+    JsonObject item = drag.add<JsonObject>();
+    item["inputVolts"] = point.inputVolts;
+    item["adcOutputVolts"] = point.adcOutputVolts;
+  }
+  unlockState();
+  sendJson(request, 200, response);
+}
+
+void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
+                                     uint8_t *body, size_t length) {
+  if (length > MaxCalibrationBackupBytes) {
+    sendError(request, 400,
+              "Invalid or oversized calibration backup file.");
+    return;
+  }
+  JsonDocument document;
+  if (deserializeJson(document, body, length)) {
+    sendError(request, 400,
+              "Calibration backup must contain valid JSON.");
+    return;
+  }
+  if ((document["schemaVersion"] | 0) != 1 ||
+      !document["teams"].is<JsonArray>() ||
+      !document["amplifierCalibration"].is<JsonObject>()) {
+    sendError(request, 400,
+              "Unsupported or incomplete calibration backup.");
+    return;
+  }
+
+  JsonArrayConst importedTeamArray =
+      document["teams"].as<JsonArrayConst>();
+  if (importedTeamArray.size() > MaxTeams) {
+    sendError(request, 400, "Backup exceeds the 20-team storage limit.");
+    return;
+  }
+  std::vector<TeamRecord> importedTeams;
+  importedTeams.reserve(importedTeamArray.size());
+  for (JsonObjectConst item : importedTeamArray) {
+    String name = item["name"] | "";
+    name.trim();
+    if (name.isEmpty() || name.length() > MaxTeamNameLength ||
+        !item["calibrations"].is<JsonArray>()) {
+      sendError(request, 400,
+                "Each team must have a valid name and both object calibrations.");
+      return;
+    }
+    for (size_t i = 0; i < name.length(); ++i) {
+      if (static_cast<uint8_t>(name[i]) < 32) {
+        sendError(request, 400, "A team name contains an invalid character.");
+        return;
+      }
+    }
+    for (const TeamRecord &existing : importedTeams) {
+      if (existing.name == name) {
+        sendError(request, 400,
+                  "Backup contains duplicate team names.");
+        return;
+      }
+    }
+
+    TeamRecord team;
+    team.name = name;
+    JsonArrayConst calibrations =
+        item["calibrations"].as<JsonArrayConst>();
+    if (calibrations.size() != 2) {
+      sendError(request, 400,
+                "Each team must include exactly two object calibrations.");
+      return;
+    }
+    bool has4424 = false;
+    bool has6412 = false;
+    for (JsonObjectConst calibration : calibrations) {
+      const String object = calibration["object"] | "";
+      if (!validCalibrationObject(object)) {
+        sendError(request, 400,
+                  "Backup contains an unsupported test object.");
+        return;
+      }
+      if ((object == "NACA 4424" && has4424) ||
+          (object == "NACA 6412" && has6412)) {
+        sendError(request, 400,
+                  "A team contains duplicate object calibrations.");
+        return;
+      }
+      has4424 = has4424 || object == "NACA 4424";
+      has6412 = has6412 || object == "NACA 6412";
+      const String mode = calibration["mode"] | "standard";
+      if (!validCalibrationMode(mode) ||
+          !calibration["points"].is<JsonArray>()) {
+        sendError(request, 400,
+                  "Object calibration mode or points are invalid.");
+        return;
+      }
+      JsonArrayConst entries = calibration["points"].as<JsonArrayConst>();
+      if (entries.size() > MaxCalibrationPoints) {
+        sendError(request, 400,
+                  "An object calibration exceeds 51 points.");
+        return;
+      }
+      std::vector<CalibrationPoint> *points =
+          calibrationForObject(team, object);
+      setCalibrationModeForObject(team, object, mode);
+      for (JsonObjectConst entry : entries) {
+        points->push_back({entry["weightGrams"] | NAN,
+                           entry["liftVolts"] | NAN,
+                           entry["dragVolts"] | NAN});
+      }
+      if (!points->empty() && !validCalibration(*points)) {
+        sendError(request, 400,
+                  "An object calibration contains invalid or non-monotonic points.");
+        return;
+      }
+    }
+    if (!has4424 || !has6412) {
+      sendError(request, 400,
+                "Each team must include both supported test objects.");
+      return;
+    }
+    importedTeams.push_back(team);
+  }
+
+  JsonObjectConst amplifier = document["amplifierCalibration"];
+  if (!amplifier["lift"].is<JsonArray>() ||
+      !amplifier["drag"].is<JsonArray>()) {
+    sendError(request, 400,
+              "Backup must include both amplifier calibration channels.");
+    return;
+  }
+  const float offsetMillivolts =
+      amplifier["inputOffsetMillivolts"] | NAN;
+  if (!isfinite(offsetMillivolts) || fabsf(offsetMillivolts) > 10000.0f) {
+    sendError(request, 400,
+              "Amplifier input offset must be between -10000 and 10000 mV.");
+    return;
+  }
+  std::vector<AmplifierCalibration::Point> importedLift;
+  std::vector<AmplifierCalibration::Point> importedDrag;
+  for (JsonObjectConst item : amplifier["lift"].as<JsonArrayConst>()) {
+    importedLift.push_back({item["inputVolts"] | NAN,
+                            item["adcOutputVolts"] | NAN});
+  }
+  for (JsonObjectConst item : amplifier["drag"].as<JsonArrayConst>()) {
+    importedDrag.push_back({item["inputVolts"] | NAN,
+                            item["adcOutputVolts"] | NAN});
+  }
+  const bool emptyAmplifierCalibration =
+      importedLift.empty() && importedDrag.empty();
+  CalibrationPolynomial liftFit;
+  CalibrationPolynomial dragFit;
+  const bool validAmplifierCurves =
+      importedLift.size() == AmplifierCalibration::DacCalibrationPointCount &&
+      importedDrag.size() == AmplifierCalibration::DacCalibrationPointCount &&
+      validAmplifierCalibration(importedLift.data(), importedLift.size()) &&
+      validAmplifierCalibration(importedDrag.data(), importedDrag.size()) &&
+      fitAmplifierLine(importedLift.data(), importedLift.size(), liftFit) &&
+      fitAmplifierLine(importedDrag.data(), importedDrag.size(), dragFit);
+  if (!emptyAmplifierCalibration && !validAmplifierCurves) {
+    sendError(request, 400,
+              "Amplifier calibration must contain two valid 11-point curves or be empty.");
+    return;
+  }
+
+  if (!lockState()) {
+    sendError(request, 503, "Calibration data is unavailable");
+    return;
+  }
+  if (testRunning || getWindTunnelControlStatus().running) {
+    unlockState();
+    sendError(request, 409,
+              "Stop the active test before importing calibration data.");
+    return;
+  }
+
+  std::vector<TeamRecord> mergedTeams = teams;
+  for (const TeamRecord &imported : importedTeams) {
+    bool replaced = false;
+    for (TeamRecord &existing : mergedTeams) {
+      if (existing.name == imported.name) {
+        existing = imported;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      if (mergedTeams.size() >= MaxTeams) {
+        unlockState();
+        sendError(request, 409,
+                  "Import would exceed the 20-team storage limit.");
+        return;
+      }
+      mergedTeams.push_back(imported);
+    }
+  }
+
+  String selectedTeam = currentTeam;
+  if (selectedTeam.isEmpty() && mergedTeams.size() > 0) {
+    const String importedSelection =
+        document["currentTeam"] | "";
+    bool selectionExists = false;
+    for (const TeamRecord &team : mergedTeams) {
+      selectionExists = selectionExists || team.name == importedSelection;
+    }
+    selectedTeam = selectionExists ? importedSelection : mergedTeams.front().name;
+  }
+  const std::vector<TeamRecord> previousTeams = teams;
+  const String previousCurrentTeam = currentTeam;
+  if (!writeStationData(mergedTeams, selectedTeam)) {
+    unlockState();
+    sendError(request, 500,
+              "Could not save imported team calibrations to SPIFFS.");
+    return;
+  }
+  const float inputOffsetVolts = offsetMillivolts / 1000.0f;
+  if (!writeAmplifierCalibration(importedLift, importedDrag,
+                                 inputOffsetVolts)) {
+    if (!writeStationData(previousTeams, previousCurrentTeam)) {
+      Serial.println(
+          "ERROR: Failed to roll back team data after amplifier calibration import failed.");
+    }
+    unlockState();
+    sendError(request, 500,
+              "Could not save imported amplifier calibration to SPIFFS.");
+    return;
+  }
+  teams = mergedTeams;
+  currentTeam = selectedTeam;
+  liftAmplifierCalibration = importedLift;
+  dragAmplifierCalibration = importedDrag;
+  amplifierInputOffsetVolts = inputOffsetVolts;
+  unlockState();
+
+  JsonDocument response;
+  response["importedTeamCount"] = importedTeams.size();
+  response["totalTeamCount"] = mergedTeams.size();
+  response["currentTeam"] = selectedTeam;
+  sendJson(request, 200, response);
+}
+
+void clearCalibrationImportRequest(AsyncWebServerRequest *request) {
+  auto *buffer =
+      static_cast<CalibrationImportRequestBody *>(request->_tempObject);
+  if (buffer != nullptr) {
+    free(buffer->data);
+    free(buffer);
+    request->_tempObject = nullptr;
+  }
+}
+
+void handleCalibrationDataImport(AsyncWebServerRequest *request,
+                                 uint8_t *body, size_t length,
+                                 size_t index, size_t total) {
+  if (total > MaxCalibrationBackupBytes) {
+    clearCalibrationImportRequest(request);
+    sendError(request, 400,
+              "Invalid or oversized calibration backup file.");
+    return;
+  }
+
+  auto *buffer =
+      static_cast<CalibrationImportRequestBody *>(request->_tempObject);
+  if (index == 0) {
+    clearCalibrationImportRequest(request);
+    buffer = static_cast<CalibrationImportRequestBody *>(
+        calloc(1, sizeof(CalibrationImportRequestBody)));
+    if (buffer == nullptr) {
+      sendError(request, 503,
+                "Could not allocate memory for the calibration backup.");
+      return;
+    }
+    buffer->data = static_cast<uint8_t *>(calloc(total + 1, 1));
+    if (buffer->data == nullptr) {
+      free(buffer);
+      sendError(request, 503,
+                "Could not allocate memory for the calibration backup.");
+      return;
+    }
+    buffer->total = total;
+    request->_tempObject = buffer;
+  }
+
+  if (buffer == nullptr || total != buffer->total ||
+      index != buffer->received || length > total - buffer->received) {
+    clearCalibrationImportRequest(request);
+    sendError(request, 400,
+              "Invalid or incomplete calibration backup request body.");
+    return;
+  }
+
+  memcpy(buffer->data + index, body, length);
+  buffer->received += length;
+  if (buffer->received < buffer->total) {
+    return;
+  }
+
+  request->_tempObject = nullptr;
+  handleCalibrationDataImportBody(request, buffer->data, buffer->received);
+  free(buffer->data);
+  free(buffer);
+}
+
 void handleStatus(AsyncWebServerRequest *request) {
   const String requestedObject =
       request->hasParam("object") ? request->getParam("object")->value()
@@ -1793,6 +2316,8 @@ void handleStatus(AsyncWebServerRequest *request) {
   }
   bool running = false;
   bool stable = false;
+  bool completed = false;
+  bool hasData = false;
   TestSettings current;
   String selectedTeam;
   String selectedObject;
@@ -1804,6 +2329,8 @@ void handleStatus(AsyncWebServerRequest *request) {
   running = testRunning;
   current = settings;
   stable = steadyStateAchieved;
+  completed = testCompleted;
+  hasData = !testSamples.empty();
   selectedTeam = currentTeam;
   selectedObject = running ? current.airfoil : requestedObject;
   const TeamRecord *team = findTeam(currentTeam);
@@ -1824,14 +2351,13 @@ void handleStatus(AsyncWebServerRequest *request) {
   response["adsError"] = getAdsError();
   const MeasurementValues values = getMeasurementValues();
   response["measurementsReady"] = isAdsConnected() && values.hasSample;
-  response["running"] = running;
+  addTestProgress(response, current, running, hasData, completed);
   response["tunnelStatus"] = running ? "Running" : "No active test";
   response["calibrationLoaded"] = teamCalibrationLoaded;
   response["forceCalibrationReady"] = teamForceCalibrationReady;
   response["calibrationMode"] = selectedCalibrationMode;
   response["calibratedSpeedMph"] = current.setpointMph;
   response["speed"] = current.setpointMph;
-  response["setpoint"] = current.setpointMph;
   response["startSpeedMph"] = current.startSpeedMph;
   response["endSpeedMph"] = current.endSpeedMph;
   response["speedIncrementMph"] = current.speedIncrementMph;
@@ -1846,7 +2372,6 @@ void handleStatus(AsyncWebServerRequest *request) {
   response["object"] = selectedObject;
   response["units"] = current.units;
   addTunnelStatus(response);
-  response["running"] = running;
   sendJson(request, 200, response);
 }
 
@@ -1864,15 +2389,6 @@ String csvEscapeField(const String &value) {
   }
   escaped += '"';
   return escaped;
-}
-
-float loadCellInputDeltaVolts(float amplifierOutputVolts, float gain,
-                              float zeroLoadOutputOffset) {
-  if (!isfinite(amplifierOutputVolts) || !isfinite(gain) || gain < 1.0f ||
-      !isfinite(zeroLoadOutputOffset)) {
-    return NAN;
-  }
-  return (amplifierOutputVolts - zeroLoadOutputOffset) / gain;
 }
 
 void handleExport(AsyncWebServerRequest *request) {
@@ -1893,19 +2409,13 @@ void handleExport(AsyncWebServerRequest *request) {
       "configured_load_cell_excitation_v,signal_chain,lift_ads_input,"
       "drag_ads_input,"
       "start_speed_mph,end_speed_mph,speed_increment_mph,"
-      "max_time_per_speed_seconds,tunnel_settling_seconds,"
+      "steady_state_wait_limit_seconds,tunnel_settling_seconds,"
       "steady_state_tolerance_n,moving_average_window_ms,"
       "required_steady_state_seconds,logging_sample_rate_hz,"
-      "lift_amplifier_gain_v_per_v,drag_amplifier_gain_v_per_v,"
-      "lift_zero_load_output_offset_v,drag_zero_load_output_offset_v,"
       "lift_adc_raw_counts,drag_adc_raw_counts,"
       "lift_amplifier_output_raw_v,drag_amplifier_output_raw_v,"
       "lift_adc_filtered_counts,drag_adc_filtered_counts,"
       "lift_amplifier_output_filtered_v,drag_amplifier_output_filtered_v,"
-      "lift_load_cell_input_delta_unfiltered_v,"
-      "drag_load_cell_input_delta_unfiltered_v,"
-      "lift_load_cell_input_delta_filtered_v,"
-      "drag_load_cell_input_delta_filtered_v,"
       "lift_force_newtons,drag_force_newtons,calibration_loaded,"
       "setpoint_speed_mph,run_complete,sample_buffer_truncated\r\n";
 
@@ -1920,28 +2430,10 @@ void handleExport(AsyncWebServerRequest *request) {
             }
             const TestSample &sample = stream->samples[stream->nextSample++];
             const TestSettings &test = stream->settings;
-            const float liftInputDeltaRaw = loadCellInputDeltaVolts(
-                sample.liftAdcVolts, test.liftAmplifierGain,
-                test.liftAmplifierOffset);
-            const float dragInputDeltaRaw = loadCellInputDeltaVolts(
-                sample.dragAdcVolts, test.dragAmplifierGain,
-                test.dragAmplifierOffset);
-            const float liftInputDeltaFiltered = loadCellInputDeltaVolts(
-                sample.liftFilteredVolts, test.liftAmplifierGain,
-                test.liftAmplifierOffset);
-            const float dragInputDeltaFiltered = loadCellInputDeltaVolts(
-                sample.dragFilteredVolts, test.dragAmplifierGain,
-                test.dragAmplifierOffset);
             stream->pending = String(sample.elapsedMs);
             auto appendValue = [&stream](const String &value) {
               stream->pending += ',';
               stream->pending += value;
-            };
-            auto appendOptionalValue = [&stream](float value) {
-              stream->pending += ',';
-              if (isfinite(value)) {
-                stream->pending += String(value, 9);
-              }
             };
             auto appendText = [&stream](const String &value) {
               stream->pending += ',';
@@ -1965,10 +2457,6 @@ void handleExport(AsyncWebServerRequest *request) {
             appendValue(String(test.movingAverageWindowMs));
             appendValue(String(test.steadyStateHoldSeconds));
             appendValue(String(test.sampleRateHz));
-            appendOptionalValue(test.liftAmplifierGain);
-            appendOptionalValue(test.dragAmplifierGain);
-            appendOptionalValue(test.liftAmplifierOffset);
-            appendOptionalValue(test.dragAmplifierOffset);
             appendValue(String(sample.liftAdcRaw, 2));
             appendValue(String(sample.dragAdcRaw, 2));
             appendValue(String(sample.liftAdcVolts, 6));
@@ -1977,10 +2465,6 @@ void handleExport(AsyncWebServerRequest *request) {
             appendValue(String(sample.dragFilteredCounts, 2));
             appendValue(String(sample.liftFilteredVolts, 6));
             appendValue(String(sample.dragFilteredVolts, 6));
-            appendOptionalValue(liftInputDeltaRaw);
-            appendOptionalValue(dragInputDeltaRaw);
-            appendOptionalValue(liftInputDeltaFiltered);
-            appendOptionalValue(dragInputDeltaFiltered);
             if (sample.calibrationLoaded) {
               appendValue(String(sample.liftNewtons, 6));
               appendValue(String(sample.dragNewtons, 6));
@@ -2040,6 +2524,7 @@ void configureRoutes() {
   server.on("/api/start", HTTP_POST, [](AsyncWebServerRequest *) {}, nullptr,
             handleStart);
   server.on("/api/stop", HTTP_POST, handleStop);
+  server.on("/api/skip-increment", HTTP_POST, handleSkipIncrement);
   server.on("/api/tunnel/set-speed", HTTP_POST, [](AsyncWebServerRequest *) {},
             nullptr, handleTunnelSetSpeed);
   server.on("/api/tunnel/start", HTTP_POST, handleTunnelStart);
@@ -2053,6 +2538,9 @@ void configureRoutes() {
   server.on("/api/amplifier-calibration", HTTP_POST,
             [](AsyncWebServerRequest *) {}, nullptr,
             handleSaveAmplifierCalibration);
+  server.on("/api/amplifier-calibration/offset", HTTP_POST,
+            [](AsyncWebServerRequest *) {}, nullptr,
+            handleSaveAmplifierInputOffset);
   server.on("/api/inputs/raw", HTTP_GET, handleRawInputs);
   server.on("/api/i2c/scan", HTTP_GET, handleI2cScan);
   server.on("/api/teams", HTTP_GET, handleTeams);
@@ -2060,6 +2548,11 @@ void configureRoutes() {
             handleCreateTeam);
   server.on("/api/team/select", HTTP_POST, [](AsyncWebServerRequest *) {},
             nullptr, handleSelectTeam);
+  server.on("/api/calibration-data", HTTP_GET,
+            handleCalibrationDataExport);
+  server.on("/api/calibration-data", HTTP_POST,
+            [](AsyncWebServerRequest *) {}, nullptr,
+            handleCalibrationDataImport);
   server.on("/api/calibration", HTTP_GET, handleCalibration);
   server.on("/api/calibration", HTTP_POST, [](AsyncWebServerRequest *) {},
             nullptr, handleSaveCalibration);
@@ -2127,23 +2620,15 @@ void updateWebServer() {
   const uint32_t speedElapsedMs = millis() - speedStepStartedAt;
   const bool tunnelSettleComplete =
       speedElapsedMs >= settings.tunnelSettleSeconds * 1000U;
+  const bool steadyStateTimeoutReached =
+      settings.stabilizationSeconds > 0 &&
+      speedElapsedMs >= settings.stabilizationSeconds * 1000U;
   if (testRunning && tunnelSettleComplete &&
-      (steadyStateAchieved ||
-       speedElapsedMs >= settings.stabilizationSeconds * 1000U)) {
-    const float direction =
-        settings.endSpeedMph >= settings.startSpeedMph ? 1.0f : -1.0f;
-    const float nextSpeed =
-        settings.setpointMph + direction * settings.speedIncrementMph;
-    const bool withinSweep =
-        direction > 0.0f ? nextSpeed <= settings.endSpeedMph + 0.001f
-                         : nextSpeed >= settings.endSpeedMph - 0.001f;
-    if (withinSweep &&
-        updateWindTunnelTargetSpeedDuringTest(nextSpeed, &stopError)) {
-      settings.setpointMph = nextSpeed;
-      speedStepStartedAt = millis();
-      resetSteadyStateTracking();
-    } else {
+      (steadyStateAchieved || steadyStateTimeoutReached)) {
+    const AdvanceResult advance = advanceTestSpeed(&stopError);
+    if (advance != AdvanceResult::Advanced) {
       testRunning = false;
+      testCompleted = advance == AdvanceResult::Finished;
       stopTunnel = true;
     }
   }
@@ -2166,6 +2651,14 @@ void updateWebServer() {
                                      false)
             : NAN;
     const bool calibrated = isfinite(lift) && isfinite(drag);
+    float liftAmplifierInputVolts = NAN;
+    float dragAmplifierInputVolts = NAN;
+    const bool liftAmplifierInputAvailable =
+        amplifierInputVoltageFromAdc(values.liftVolts, true,
+                                     liftAmplifierInputVolts);
+    const bool dragAmplifierInputAvailable =
+        amplifierInputVoltageFromAdc(values.dragVolts, false,
+                                     dragAmplifierInputVolts);
     const uint32_t sampleTime = millis();
     const bool settling =
         sampleTime - speedStepStartedAt < settings.tunnelSettleSeconds * 1000U;
@@ -2196,9 +2689,8 @@ void updateWebServer() {
 
     if (measurementSocket.count() > 0) {
       JsonDocument measurement;
-      measurement["running"] = true;
+      addTestProgress(measurement, settings, true, true, false);
       measurement["adsAvailable"] = true;
-      measurement["setpoint"] = settings.setpointMph;
       measurement["speed"] = settings.setpointMph;
       measurement["steadyState"] = steadyState;
       measurement["settling"] = settling;
@@ -2212,6 +2704,16 @@ void updateWebServer() {
       measurement["dragRaw"] = values.dragRaw;
       measurement["liftVolts"] = values.liftVolts;
       measurement["dragVolts"] = values.dragVolts;
+      if (liftAmplifierInputAvailable) {
+        measurement["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
+      } else {
+        measurement["liftAmplifierInputVolts"] = nullptr;
+      }
+      if (dragAmplifierInputAvailable) {
+        measurement["dragAmplifierInputVolts"] = dragAmplifierInputVolts;
+      } else {
+        measurement["dragAmplifierInputVolts"] = nullptr;
+      }
       measurement["sampleSequence"] = values.sequence;
       if (calibrated) {
         measurement["lift"] = lift;

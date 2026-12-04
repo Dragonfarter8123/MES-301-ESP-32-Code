@@ -51,15 +51,9 @@ Operators can create teams and calibrate lift and drag against known weights
 for either test object. Calibration is stored on the ESP32 in SPIFFS. During a
 test, the dashboard records readings and calibrated force where available,
 then exports CSV data including raw and filtered counts, amplifier output
-voltages, test settings, and force values. Optional amplifier gain and
-zero-load output offset settings add calculated load-cell differential input
-voltage relative to zero load:
-
-`(amplifier output voltage - zero-load output offset) / amplifier gain`
-
-The calculation is left blank if either setting is unknown. It represents the
-bridge signal change from its zero-load baseline, not an absolute voltage
-from either bridge leg.
+voltages, test settings, and force values. Calibration can be exported to or
+imported from a client-side JSON backup. Import overwrites matching team names
+while retaining teams absent from the file.
 
 The calibration table begins with one entry and adds the next after its weight
 and both voltage values are filled. In Standard mode, an operator can select an
@@ -84,8 +78,66 @@ and should be checked against known loads.
 
 The default sweep is 21, 26, 31, and 36 mph. Each step waits for the configured
 tunnel settling time, then advances when calibrated readings meet the
-steady-state criteria or when the per-speed timeout expires. A calibration is
+steady-state criteria or when the per-speed time limit expires. The limit can
+be set to Never, which waits for steady state indefinitely. A calibration is
 needed for force-based steady-state detection.
+
+## Current software configuration and recent progress
+
+The current working branch is `FINAL-CODE-ESP32` at V23 (commit
+`377729a`). The dashboard and firmware continue to use per-team, per-object
+calibration while preserving the original Standard calibration path.
+
+- **Acquisition:** ADS1115 address `0x48` reads lift single-ended on A3 and
+  drag single-ended on A0, using `GAIN_EIGHT` (±0.512 V conversion range) and
+  an 860 SPS converter setting. Inputs are filtered with a 64-sample DFT
+  retaining DC and the first frequency bin. Test logging is configurable up
+  to 50 Hz.
+- **Calibration:** Standard mode maps measured amplifier-output voltage to
+  force. Cascaded mode first reverses the saved linear amplifier curve to
+  infer the load-cell voltage, then applies the selected team's curve.
+  Real-time force and inferred amplifier-input readings each use trailing
+  five-second averages. Both groups are fully hidden until **Additional
+  information** is selected. Inferred input uses global amplifier calibration
+  and does not depend on team selection or load-cell calibration mode.
+- **Amplifier calibration:** The Internal Testing tab requests explicit
+  confirmation that tunnel hardware is disconnected, then commands DAC values
+  from 0 to 10 V in 1 V steps. It settles for two seconds and averages
+  distinct ADS1115 samples for two seconds at each point. Divider input and
+  measured output points are saved to SPIFFS and fit as linear curves. A
+  signed offset entered in millivolts is saved with the curves and applied
+  after inverse conversion for both channels and cascaded force calculations.
+  Test startup checks for both amplifier curves and opens the Internal Testing
+  amplifier-calibration page if either is missing.
+- **Calibration backup:** Operators can download all team and amplifier
+  calibration data as a client-side JSON file and import it later. Import
+  validates the file, replaces teams with matching names, adds new teams,
+  preserves teams not present in the file, and imports the global amplifier
+  curves and offset separately from teams. The version-1 backup schema
+  supports up to 20 teams and 51 points per object calibration. Import requests
+  are buffered across HTTP body chunks and limited to 256 KiB. Back up
+  calibration before uploading a new SPIFFS filesystem image, since that
+  upload can erase the stored records.
+- **DAC and tunnel safety:** The DAC test accepts direct millivolt commands;
+  its range is 0–10,000 mV with 1 mV command steps. No DAC output calibration
+  table or hardcoded amplifier curve is applied, and the ESP32 cannot read
+  back the physical DAC output. DAC bench testing is enabled, but tunnel
+  hardware control and its safety-verification flags remain disabled. Test
+  sweeps are therefore simulation-only and do not command the fan.
+- **Test and export:** The default sweep is 21–36 mph in 5 mph steps, with a
+  120-second per-speed limit, five-second tunnel settling delay, five-second
+  moving-average window, and ten-second steady-state hold. CSV export contains
+  32 columns for setup, ADC, amplifier-output, force, and completion data.
+  The per-speed wait can instead be set to Never, which waits for steady state
+  indefinitely; Run Test displays current windspeed and increment progress
+  and can skip the current increment.
+  Optional amplifier-correction settings and derived correction columns have
+  been removed. Steady state compares every sliding force-average sub-window
+  against the full moving average. The sub-window defaults to one second; for
+  a full window of one second or less, it is one-fifth of that duration. The
+  Run Test page continues to show live force before steady state and charts
+  amplifier-calibrated inferred input voltage instead of ADC counts/output
+  voltage.
 
 ## Version history and branch decision
 
@@ -99,10 +151,11 @@ needed for force-based steady-state detection.
   V14 branch changed the suggested/default sweep to 20–40 mph. Those endpoints
   are just outside the supplied measured airspeed points (20.54–39.98 mph),
   so the V12 21–36 mph sweep was retained as the safer default.
-- **Current `FINAL-CODE-ESP32` — V15:** The current branch has advanced beyond
-  V12 through commits titled “V13 Fixed ads1115 bug,” “V14 updated UI and
-  Fixed test issues,” and “V15 Works?”. V12 and the separate DAC V14 branch
-  remain available; the current branch is not a destructive rewrite of them.
+- **Current `FINAL-CODE-ESP32` — V23:** The current branch has advanced beyond
+  V12 through later UI, calibration, acquisition, and DAC work. At the time
+  this summary was updated, HEAD was `377729a`. V12 and the separate DAC V14
+  branch remain available; the current branch is not a destructive rewrite of
+  them.
 
 The initial V12/V14 comparison found that the core firmware implementation
 was already aligned; the differences being considered were mainly UI,
@@ -130,19 +183,7 @@ Start errors were written to a message located on the Test Setup page. When
 Start Test was clicked from another page, errors such as a missing team or an
 unavailable ADS1115 were therefore easy to miss. The UI now takes the operator
 to Test Setup, displays the error, and focuses the invalid setting. Advanced
-timing and optional amplifier-correction controls are collapsed to make the
-normal setup shorter.
-
-### Optional CSV input-delta settings remain separate
-
-The CSV already recorded ADS1115 and amplifier-output values, but calculating
-the load-cell signal delta before amplification with the optional CSV columns
-requires each channel's scalar gain and zero-load output offset. These are
-separate from the hardcoded curve calibration. Test Setup accepts the optional
-settings rather than assuming them. The lift offset is prefilled at 1.0 V
-based on the operator's report and should be verified with no load; drag gain
-and offset must be measured/configured before those optional CSV values can be
-calculated.
+timing controls are collapsed to make the normal setup shorter.
 
 ### Calibration measurements come from different stages
 
@@ -162,10 +203,16 @@ separately from team/load-cell calibration.
   false, safety prerequisites are not marked verified, and the H-6910 must
   remain disconnected until its input range, polarity, common reference, and
   safe-stop behavior have been independently confirmed.
-- Firmware and SPIFFS builds have succeeded. Browser checks exercised the new
-  calibration tab, a simulated 11-point sweep and save, and cancellation with
-  DAC-zero cleanup. Earlier checks also covered setup errors and live
-  averaging with simulated readings.
+- Firmware (`platformio run`) and SPIFFS (`platformio run -t buildfs`) builds
+  pass. `git diff --check` passes. Browser checks with mocked API responses
+  verified that real-time boxes are fully hidden until enabled, inferred
+  voltage works without a selected team, and backups include universal
+  amplifier curves and offset. The Never timeout submits zero, and skipping an
+  increment updates speed/progress. CSV header and calibrated/uncalibrated
+  row widths were checked at 32 columns each.
+- Browser/API mocks do not validate ESP32 persistence, actual request behavior
+  on the device, DAC voltage accuracy, ADS1115 readings, or load-cell force
+  accuracy. Physical calibration and safety verification remain outstanding.
 - These software checks do not replace physical verification. Confirm the
   installed amplifier models, gain and zero-load offsets; check ADS1115 input
   voltages and A0/A3 channel behavior with a meter; calibrate using known

@@ -89,11 +89,22 @@ separately in SPIFFS as `/amplifier_calibration.json` and is used by cascaded
 force conversion after restart. Filesystem uploads can erase SPIFFS
 calibration data, so preserve it before using `uploadfs`. The firmware fits a
 line to the amplifier input/output voltage points, then inverts its slope and
-offset against the live ADS1115 output to recover the input voltage.
-The Real-Time Measurement page displays this inferred amplifier input voltage
-alongside calibrated force. The line extends beyond measured amplifier
-outputs; extrapolated force is less reliable than interpolation, so validate
-it with known loads.
+offset against the live ADS1115 output to recover the input voltage. After a
+valid amplifier sweep, the Amplifier Calibration tab allows a signed
+millivolt offset to be saved; it is added to the inferred input voltage for
+both channels and to cascaded force calculations. The offset accepts decimal
+values without a fixed UI step because it is a software correction, not a DAC
+command.
+Starting a test requires valid amplifier curves for both channels. If they
+are missing or cannot be checked, the dashboard opens Internal Testing >
+Amplifier Calibration and blocks the test until calibration is available.
+The Real-Time Measurement page can display inferred amplifier input voltage
+using the global amplifier calibration, without requiring a team or load-cell
+calibration mode. Calibrated force still requires the selected team's
+team/object calibration. Both display groups remain fully hidden until
+**Additional information** is selected. The line extends beyond measured
+amplifier outputs; extrapolated force is less reliable than interpolation, so
+validate it with known loads.
 Calibration only describes the data supplied by the operator; validate the
 sensor, loads, and units physically. Existing team-only calibration records
 are preserved under the default object, NACA 4424, and Standard mode because
@@ -104,7 +115,11 @@ select a row and capture a one-second average of distinct live ADS1115 readings
 to fill its lift and drag voltages. Cascaded mode uses manually entered
 pre-amplifier load-cell voltages.
 The Calibration page can also download the selected team's current
-test-object calibration as a CSV file.
+test-object calibration as a CSV file, or export/import a JSON backup of all
+team and amplifier calibration data. The amplifier curves and offset are
+stored once in the backup as global calibration, not under any team. Import
+replaces matching team names, adds new names, preserves teams absent from the
+file, and imports the global amplifier curves and offset.
 Uploading a replacement SPIFFS filesystem image can erase locally stored
 teams and calibration records; preserve those values before using `uploadfs`.
 
@@ -124,47 +139,55 @@ before calibration and test logging. With two channels this bin is about
 actual ADC throughput. The user-configured test logging rate (up to 50 Hz)
 is separate from the ADC conversion rate.
 
-For each test speed, steady state is reached when both calibrated force
-readings remain within the configured absolute force tolerance of their
-moving averages for the configured continuous hold duration. The tolerance
-is entered in the selected display unit (Newtons, pounds-force, or
-grams-force) and converted to Newtons for firmware evaluation. The
-moving-average window and hold duration are also user-configurable. After
-each speed change, the tunnel settling delay must expire before steady-state
-checking or per-speed advancement can occur. The sweep then advances on
-steady state or when the maximum time at that speed expires; a timeout does
-not claim stability. Calibration is required for this force-based criterion.
+For each test speed, the firmware fills the configured moving-average window
+with calibrated force samples. It then compares each sliding sub-window
+average with the full-window average and requires every lift and drag
+sub-average to remain within the configured absolute force tolerance for the
+continuous hold duration. The sub-window defaults to one second; if the full
+window is one second or less, the sub-window is one-fifth of the full window.
+The tolerance is entered in the selected display unit (Newtons,
+pounds-force, or grams-force) and converted to Newtons for firmware
+evaluation. The moving-average window and hold duration are user-configurable.
+After each speed change, the tunnel settling delay must expire before
+steady-state checking or per-speed advancement can occur. The sweep advances
+on steady state or when the configured time limit at that speed expires; a
+timeout does not claim stability. Select **Never** to wait indefinitely at a
+speed until the steady-state condition is met.
 
 The dashboard's **Real-Time Measurement** page streams live ADS1115 data over
 a dedicated WebSocket while open and graphs raw lift/drag amplifier-output
-voltages over a rolling 30-second window. Its optional calibrated-force
-display uses the selected team's calibration for the selected test object and
-shows force in grams-force (gf); values are unavailable when calibration is
-missing or the curve calculation is invalid. The Overview card has an
-independent force-unit selector for grams-force, newtons, or pounds-force.
-These display choices do not change calibration data or test calculations.
-The **Run Test** page shows filtered readings collected during a test run.
+voltages over a rolling 30-second window. When **Additional information** is
+checked, inferred amplifier input is displayed using the universal amplifier
+curves regardless of team selection or load-cell calibration mode. Calibrated
+force uses the selected team's calibration for the selected test object and
+shows force in grams-force (gf); it is unavailable when team calibration is
+missing or the curve calculation is invalid. Both measurement groups are
+entirely hidden when the checkbox is off. The Overview card has an independent
+force-unit selector for grams-force, newtons, or pounds-force. These display
+choices do not change calibration data or test calculations.
+The **Run Test** page shows calibrated force on each live sample, regardless
+of whether the test is currently steady. It replaces the filtered ADC counts
+and amplifier-output display with inferred amplifier-input voltage and charts
+that inferred voltage over time. The separate steady-state value is populated
+only after the stability condition is met. Run Test also shows the current
+windspeed and increment progress, with a control to skip the current speed
+increment.
 Test CSV downloads use one header and one row per sample. Each row repeats
 test setup values—including the selected calibration mode—and includes raw
 and filtered ADC counts, raw and filtered amplifier-output voltages,
 calibrated lift/drag force in Newtons (blank when calibration is unavailable),
 display units, configured excitation, channels, and commanded speed setpoint.
-Test Setup also accepts each amplifier's gain
-and measured zero-load output offset. When both values are provided, the CSV
-includes unfiltered and filtered load-cell differential input voltage relative
-to zero load, calculated as `(amplifier output - zero-load output offset) /
-gain`; it also records the gain and offset used. If either value is unknown,
-the derived voltage is left blank rather than estimated. This is a CSV with
-columns, not a multi-sheet Excel workbook. The derived voltage represents the
-load-cell bridge signal change from its zero-load baseline, not an absolute
-voltage from either bridge leg. It does not claim a measured airflow speed.
+The CSV has columns, not multiple worksheets, and does not claim a measured
+airflow speed.
 `run_complete` and `sample_buffer_truncated` flag an in-progress export or
 data exceeding the in-memory sample limit. Starting another test before
 downloading the previous test's CSV prompts for confirmation because starting
 the new run replaces its in-memory data.
 Test Setup defaults to 21–36 mph in 5 mph steps (21, 26, 31, and 36 mph), a
-120-second maximum per speed, a 5-second tunnel settling delay, a 5-second
-moving-average window, and a 10-second steady-state hold. The logging
+120-second wait limit per speed, a 5-second tunnel settling delay, a 5-second
+moving-average window, and a 10-second steady-state hold. The wait-limit menu
+also offers **Never**, which waits for steady state without a time-based
+advance. A limit of zero in the exported CSV means Never. The logging
 sample-rate input is independent of real-time display polling.
 
 ## Wind-tunnel control and DFR0971 DAC
@@ -175,9 +198,12 @@ workbook airspeed point use linear extrapolation from the first two
 speed-to-voltage pairs, down to 4 mph. Estimated fan RPM is calculated
 separately from the airspeed/RPM data.
 Each speed first waits for the configured tunnel settling delay, then is held
-until steady state is reached or its configured maximum time at that speed
-expires. The final speed is held for the same condition. The whole sweep is
-limited to one hour. Start Test runs the sweep; Stop Test stops it.
+until steady state is reached or its configured wait limit expires. The final
+speed is held for the same condition. With a finite limit, the total configured
+sweep duration is limited to one hour; selecting Never removes the time-based
+advance and may leave the test waiting indefinitely. Start Test runs the
+sweep; Skip Current Increment advances to the next configured speed, and Stop
+Test stops it.
 Wind-tunnel hardware control is
 disabled by default:
 `TunnelHardwareControlEnabled`, `TunnelSafetyPrerequisitesVerified`, and

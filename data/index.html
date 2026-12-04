@@ -45,6 +45,7 @@
     .value { font-weight: bold; text-align: right; }
     .measurements { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     .measure { border: 1px solid var(--line); padding: 12px; }
+    [hidden] { display: none !important; }
     #liftMeasure[hidden], #dragMeasure[hidden] { display: none; }
     .measure h3 { margin: 0 0 9px; font-size: 12px; text-transform: uppercase; }
     .force { font-size: 25px; font-weight: bold; }
@@ -64,6 +65,7 @@
     .setup-details[open] summary { border-bottom: 1px solid var(--line); }
     .details-body { padding: 14px; }
     .chart-wrap { height: 300px; margin-top: 8px; }
+    progress { width: 100%; height: 18px; }
     .table-wrap { overflow-x: auto; margin-top: 12px; }
     table { width: 100%; border-collapse: collapse; min-width: 470px; }
     th, td { padding: 8px; border: 1px solid var(--line); text-align: left; }
@@ -160,24 +162,38 @@
               <h3>Lift · ADS1115 A3</h3>
               <div class="force" id="liftValue">—</div>
               <div id="liftUnit">Force unavailable</div>
-              <div class="raw">Filtered ADC input: <span id="liftRaw">—</span> counts · Amplifier output: <span id="liftVolts">—</span> V</div>
+              <div class="raw">Inferred amplifier input: <span id="liftAmplifierInput">—</span> V</div>
               <div class="raw">Steady-state value: <span id="liftSteady">—</span></div>
             </div>
             <div class="measure" id="dragMeasure">
               <h3>Drag · ADS1115 A0</h3>
               <div class="force" id="dragValue">—</div>
               <div id="dragUnit">Force unavailable</div>
-              <div class="raw">Filtered ADC input: <span id="dragRaw">—</span> counts · Amplifier output: <span id="dragVolts">—</span> V</div>
+              <div class="raw">Inferred amplifier input: <span id="dragAmplifierInput">—</span> V</div>
               <div class="raw">Steady-state value: <span id="dragSteady">—</span></div>
             </div>
           </div>
-          <h3>Output Voltage History</h3>
-          <div class="muted">Filtered amplifier output voltage (mV) · Horizontal axis: sample sequence</div>
+          <h3>Input Voltage</h3>
+          <div class="muted">Inferred amplifier input voltage (mV) · Horizontal axis: sample sequence</div>
           <div class="message" id="adcSaturationNotice" role="status" hidden>ADC is at its measurement limit; verify analog signal range and hardware wiring.</div>
-          <div class="chart-wrap"><canvas id="chart" aria-label="Lift and drag output voltage in millivolts over time"></canvas></div>
+          <div class="chart-wrap"><canvas id="chart" aria-label="Lift and drag inferred amplifier input voltage in millivolts over time"></canvas></div>
           <div class="legend">
-            <span id="liftLegend">Lift voltage</span>
-            <span class="drag" id="dragLegend">Drag voltage</span>
+            <span id="liftLegend">Lift inferred input</span>
+            <span class="drag" id="dragLegend">Drag inferred input</span>
+          </div>
+          <div class="setpoint">
+            <strong>Current windspeed:</strong>
+            <span class="setpoint-value" id="currentTestSpeed">—</span>
+          </div>
+          <div class="setpoint">
+            <div class="rows">
+              <span>Test progress</span>
+              <span class="value" id="testProgressLabel">—</span>
+            </div>
+            <progress id="testProgress" max="100" value="0" aria-label="Test increment progress"></progress>
+          </div>
+          <div class="actions" style="margin-top: 12px">
+            <button type="button" id="skipIncrementBtn" onclick="skipCurrentIncrement()" hidden>Skip Current Increment</button>
           </div>
           <div class="footer">Samples collected: <span id="sampleCount">0</span></div>
           <div class="actions"><button onclick="exportCSV()">Download CSV</button></div>
@@ -223,36 +239,19 @@
               <input id="speedIncrement" type="number" min="0.5" max="20" value="5" step="0.5" required>
             </div>
           </div>
-          <details class="setup-details" id="amplifierSettings">
-            <summary>Optional amplifier correction for CSV</summary>
-            <div class="details-body">
-              <div class="muted">Enter each amplifier's gain and measured output at zero load. CSV correction is (output − offset) ÷ gain. Unknown values stay blank. Verify the lift's prefilled 1.0 V offset with no load.</div>
-              <div class="form-grid two">
-                <div>
-                  <label for="liftAmplifierGain">Lift amplifier gain (V/V)</label>
-                  <input id="liftAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Optional">
-                </div>
-                <div>
-                  <label for="liftAmplifierOffset">Lift zero-load output offset (V)</label>
-                  <input id="liftAmplifierOffset" type="number" min="-10" max="10" step="any" value="1.0">
-                </div>
-                <div>
-                  <label for="dragAmplifierGain">Drag amplifier gain (V/V)</label>
-                  <input id="dragAmplifierGain" type="number" min="1" max="10000" step="any" placeholder="Optional">
-                </div>
-                <div>
-                  <label for="dragAmplifierOffset">Drag zero-load output offset (V)</label>
-                  <input id="dragAmplifierOffset" type="number" min="-10" max="10" step="any" placeholder="Optional">
-                </div>
-              </div>
-            </div>
-          </details>
           <details class="setup-details" id="advancedSettings">
             <summary>Advanced timing and data quality</summary>
             <div class="details-body">
               <div class="form-grid">
                 <div>
-                  <label for="stabilizationSeconds">Maximum time at each speed (seconds)</label>
+                  <label for="steadyStateTimeoutMode">Wait for steady state before moving on</label>
+                  <select id="steadyStateTimeoutMode" onchange="updateSteadyStateTimeoutMode()">
+                    <option value="timeout">Use a time limit</option>
+                    <option value="never">Never (wait indefinitely)</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="stabilizationSeconds">Time limit at each speed (seconds)</label>
                   <input id="stabilizationSeconds" type="number" min="1" max="3600" step="1" value="120" required>
                 </div>
                 <div>
@@ -278,10 +277,9 @@
                   <input id="steadyStateHold" type="number" min="1" max="3600" step="1" value="10" required>
                 </div>
               </div>
-              <div class="notice">After each speed change, the tunnel settles first. The sweep then advances when calibrated readings stay within tolerance for the required duration, or when the per-speed timeout expires.</div>
+              <div class="notice">After each speed change, the tunnel settles first. With a time limit, the test advances when steady state is reached or the limit expires. Choose Never to wait at that speed until steady state is reached.</div>
             </div>
           </details>
-          <div class="notice"><strong>Simulation mode:</strong> Start Test does not command the fan. The default 21–36 mph sweep is within the supplied calibration range; use only approved tunnel speeds.</div>
           <div class="message" id="setupMessage" role="status" aria-live="polite"></div>
         </div>
       </div>
@@ -294,11 +292,11 @@
           <div class="actions">
             <label>
               <input id="realtimeShowForce" type="checkbox" onchange="updateRealtimeCalibrationOption()">
-              Show calibrated force in grams-force (gf)
+              Additional information
             </label>
           </div>
-          <div class="message" id="realtimeCalibrationStatus" role="status" aria-live="polite">
-            Force display is off. When enabled, it uses the selected team's calibration and test object.
+          <div class="message" id="realtimeCalibrationStatus" role="status" aria-live="polite" hidden>
+            When enabled, inferred voltage uses the global amplifier calibration; force uses the selected team's calibration and test object.
           </div>
           <div class="measurements" id="realtimeCalibratedForces" hidden>
             <div class="measure">
@@ -392,6 +390,9 @@
           <div class="actions" style="margin-top: 12px">
             <button type="button" onclick="saveCalibration()">Save Calibration for Current Team</button>
             <button type="button" onclick="downloadCalibrationCSV()">Download Calibration CSV</button>
+            <button type="button" onclick="downloadAllCalibrationData()">Save All Calibration Data</button>
+            <button type="button" onclick="$('calibrationImportFile').click()">Load Calibration Data</button>
+            <input id="calibrationImportFile" type="file" accept=".json,application/json" hidden onchange="importAllCalibrationData(this)">
           </div>
           <div class="message" id="calibrationMessage" role="status"></div>
         </div>
@@ -450,9 +451,15 @@
           </div>
           <div class="message" id="amplifierCalibrationMessage" role="status" aria-live="polite">No calibration sweep is running.</div>
           <div class="muted" id="amplifierCalibrationStatus">Loading saved calibration…</div>
+          <div id="amplifierOffsetSettings" hidden>
+            <label for="amplifierInputOffset">Inferred amplifier input offset (mV)</label>
+            <input id="amplifierInputOffset" type="number" min="-10000" max="10000" step="any" value="0">
+            <div class="muted">This signed offset is added to the inferred amplifier input for both channels and to cascaded force calculations.</div>
+            <button type="button" onclick="saveAmplifierInputOffset()">Save offset</button>
+          </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Calibrated DAC output (mV)</th><th>Calculated amplifier input (mV)</th><th>Lift ADS output (mV)</th><th>Drag ADS output (mV)</th></tr></thead>
+              <thead><tr><th>DAC command (mV)</th><th>Calculated amplifier input (mV)</th><th>Lift ADS output (mV)</th><th>Drag ADS output (mV)</th></tr></thead>
               <tbody id="amplifierCalibrationRows"></tbody>
             </table>
           </div>
@@ -466,14 +473,17 @@
       status: '/api/status',
       start: '/api/start',
       stop: '/api/stop',
+      skipIncrement: '/api/skip-increment',
       dacStatus: '/api/tunnel/status',
       dacOutput: '/api/tunnel/bench-output',
       dacStop: '/api/tunnel/bench-stop',
       rawInputs: '/api/inputs/raw',
       amplifierCalibration: '/api/amplifier-calibration',
+      amplifierCalibrationOffset: '/api/amplifier-calibration/offset',
       teams: '/api/teams',
       selectTeam: '/api/team/select',
       calibration: '/api/calibration',
+      calibrationData: '/api/calibration-data',
       csv: '/api/export.csv'
     };
     const $ = id => document.getElementById(id);
@@ -487,6 +497,7 @@
     })();
     let running = false;
     let startingTest = false;
+    let testHasProgress = false;
     let calibrationLoaded = false;
     let currentCalibrationMode = 'standard';
     let samples = [];
@@ -541,6 +552,11 @@
       input.max = String(100 / forceUnitToNewtons(selectedUnit));
     }
 
+    function updateSteadyStateTimeoutMode() {
+      $('stabilizationSeconds').disabled =
+        $('steadyStateTimeoutMode').value === 'never';
+    }
+
     function showPage(page) {
       if (amplifierCalibrationInProgress &&
           page !== 'amplifier-calibration') {
@@ -558,6 +574,16 @@
       const element = $('setupMessage');
       element.textContent = message;
       element.classList.toggle('error', isError);
+    }
+
+    function showAmplifierCalibrationRequired(message) {
+      const internalTestingToggle = $('internalTestingToggle');
+      if (!internalTestingToggle.checked) {
+        internalTestingToggle.checked = true;
+        toggleInternalTesting(true);
+      }
+      showPage('amplifier-calibration');
+      setAmplifierCalibrationMessage(message, true);
     }
 
     function showSetupError(message) {
@@ -672,13 +698,43 @@
         const lift = Array.isArray(result.lift) ? result.lift : [];
         const drag = Array.isArray(result.drag) ? result.drag : [];
         renderAmplifierCalibration(lift, drag, ratio);
+        const offsetMillivolts = Number(result.inputOffsetMillivolts);
+        $('amplifierOffsetSettings').hidden =
+          !result.calibrationLoaded;
+        if (result.calibrationLoaded) {
+          $('amplifierInputOffset').disabled = false;
+        }
+        if (Number.isFinite(offsetMillivolts)) {
+          $('amplifierInputOffset').value = String(offsetMillivolts);
+        }
         $('amplifierCalibrationStatus').textContent =
           result.calibrationLoaded
-            ? `Saved calibration loaded · ${Math.min(lift.length, drag.length)} points · divider ratio ${ratio.toPrecision(6)}.`
+            ? `Saved calibration loaded · ${Math.min(lift.length, drag.length)} points · input offset ${Number.isFinite(offsetMillivolts) ? String(offsetMillivolts) : '0'} mV.`
             : 'No valid amplifier calibration is saved.';
       } catch (error) {
         $('amplifierCalibrationStatus').textContent =
           `Could not load saved amplifier calibration: ${error.message}`;
+      }
+    }
+
+    async function saveAmplifierInputOffset() {
+      const input = $('amplifierInputOffset');
+      if (!input.reportValidity()) return;
+      try {
+        await requestJson(API.amplifierCalibrationOffset, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inputOffsetMillivolts: Number(input.value)
+          })
+        });
+        setAmplifierCalibrationMessage(
+          `Inferred amplifier input offset set to ${Number(input.value)} mV for both channels.`
+        );
+        await refreshAmplifierCalibration();
+      } catch (error) {
+        setAmplifierCalibrationMessage(
+          `Could not save amplifier input offset: ${error.message}`, true);
       }
     }
 
@@ -910,20 +966,23 @@
     function clearMeasurements() {
       samples = [];
       lastSequence = null;
+      testHasProgress = false;
       latestTestMeasurement = null;
       $('liftValue').textContent = '—';
       $('dragValue').textContent = '—';
       $('liftUnit').textContent = 'Force unavailable';
       $('dragUnit').textContent = 'Force unavailable';
-      $('liftRaw').textContent = '—';
-      $('dragRaw').textContent = '—';
-      $('liftVolts').textContent = '—';
-      $('dragVolts').textContent = '—';
+      $('liftAmplifierInput').textContent = '—';
+      $('dragAmplifierInput').textContent = '—';
       $('liftSteady').textContent = '—';
       $('dragSteady').textContent = '—';
       $('overviewLift').textContent = '—';
       $('overviewDrag').textContent = '—';
       $('sampleCount').textContent = '0';
+      $('currentTestSpeed').textContent = '—';
+      $('testProgressLabel').textContent = '—';
+      $('testProgress').value = 0;
+      $('skipIncrementBtn').hidden = true;
       $('adcSaturationNotice').hidden = true;
       $('measurementState').textContent = 'No active test';
       $('steadyStateTestStatus').textContent = 'Steady state is evaluated during an active test.';
@@ -936,6 +995,9 @@
       $('startBtn').disabled = running || startingTest;
       $('startBtn').textContent = running ? 'Test Running' : startingTest ? 'Starting…' : 'Start Test';
       $('stopBtn').disabled = !running;
+      $('skipIncrementBtn').hidden = !running;
+      $('skipIncrementBtn').disabled = !running;
+      if (running) testHasProgress = true;
       const completed = !running && samples.length > 0;
       $('testState').textContent = running ? 'Running' : completed ? 'Complete' : 'No active test';
       $('measurementState').textContent = running
@@ -946,6 +1008,31 @@
       } else if (completed) {
         $('steadyStateTestStatus').textContent = 'Test complete; final steady-state status is retained above.';
       }
+    }
+
+    function updateTestProgress(data) {
+      if (data.running || data.testHasData) testHasProgress = true;
+      const speed = Number(data.setpoint);
+      if (!testHasProgress || !Number.isFinite(speed)) {
+        $('currentTestSpeed').textContent = '—';
+        $('testProgressLabel').textContent = '—';
+        $('testProgress').value = 0;
+        return;
+      }
+
+      const totalSteps = Math.max(1, Number(data.totalTestSteps) || 1);
+      const currentStep = Math.min(
+        totalSteps,
+        Math.max(1, Number(data.testStepIndex) || 1)
+      );
+      const complete = Boolean(data.testCompleted);
+      $('currentTestSpeed').textContent = `${speed.toFixed(1)} mph`;
+      $('testProgress').value = complete
+        ? 100
+        : (currentStep / totalSteps) * 100;
+      $('testProgressLabel').textContent = complete
+        ? `Complete · ${totalSteps} increments`
+        : `${currentStep} of ${totalSteps} increments${data.running ? '' : ' · stopped'}`;
     }
 
     function scheduleMeasurementReconnect() {
@@ -973,9 +1060,7 @@
       const fields = [
         'startSpeed', 'endSpeed', 'speedIncrement',
         'stabilizationSeconds', 'tunnelSettleSeconds', 'steadyStateError',
-        'movingAverageWindow', 'steadyStateHold', 'sampleRate',
-        'liftAmplifierGain', 'liftAmplifierOffset',
-        'dragAmplifierGain', 'dragAmplifierOffset'
+        'movingAverageWindow', 'steadyStateHold', 'sampleRate'
       ].map($);
       const invalidField = fields.find(field => !field.validity.valid);
       if (invalidField) {
@@ -983,53 +1068,67 @@
         if ($('advancedSettings').contains(invalidField)) {
           $('advancedSettings').open = true;
         }
-        if ($('amplifierSettings').contains(invalidField)) {
-          $('amplifierSettings').open = true;
-        }
         invalidField.reportValidity();
         setSetupMessage('Please correct the highlighted setting before starting.', true);
         return;
       }
-      if (Number($('steadyStateHold').value) +
-          Number($('tunnelSettleSeconds').value) >
-          Number($('stabilizationSeconds').value)) {
+      if ($('steadyStateTimeoutMode').value !== 'never' &&
+          Number($('steadyStateHold').value) +
+            Number($('tunnelSettleSeconds').value) >
+            Number($('stabilizationSeconds').value)) {
         showPage('setup');
         $('advancedSettings').open = true;
         $('steadyStateHold').setCustomValidity('Tunnel settling time plus required steady duration must not exceed the per-speed timeout.');
         $('steadyStateHold').reportValidity();
         $('steadyStateHold').setCustomValidity('');
-        setSetupMessage('The steady duration plus settling time must fit within the maximum time at each speed.', true);
-        return;
-      }
-      if (hasUndownloadedTest &&
-          !window.confirm('The previous test CSV has not been downloaded. Continue and replace that test data, or cancel to go back and download it first?')) {
-        showPage('measurements');
+        setSetupMessage('The steady duration plus settling time must fit within the time limit at each speed.', true);
         return;
       }
       startingTest = true;
       $('startBtn').disabled = true;
       $('startBtn').textContent = 'Starting…';
-      const body = {
-        team: $('team').value,
-        object: $('object').value,
-        units: $('units').value,
-        startSpeed: Number($('startSpeed').value),
-        endSpeed: Number($('endSpeed').value),
-        speedIncrement: Number($('speedIncrement').value),
-        stabilizationSeconds: Number($('stabilizationSeconds').value),
-        tunnelSettleSeconds: Number($('tunnelSettleSeconds').value),
-        steadyStateErrorNewtons:
-          Number($('steadyStateError').value) *
-          forceUnitToNewtons($('units').value),
-        movingAverageWindowMs: Math.round(Number($('movingAverageWindow').value) * 1000),
-        steadyStateHoldSeconds: Number($('steadyStateHold').value),
-        sampleRate: Number($('sampleRate').value),
-        liftAmplifierGain: $('liftAmplifierGain').value || null,
-        liftAmplifierOffset: $('liftAmplifierOffset').value || null,
-        dragAmplifierGain: $('dragAmplifierGain').value || null,
-        dragAmplifierOffset: $('dragAmplifierOffset').value || null
-      };
       try {
+        let amplifierCalibration;
+        try {
+          amplifierCalibration = await requestJson(
+            API.amplifierCalibration,
+            { cache: 'no-store' }
+          );
+        } catch (error) {
+          showAmplifierCalibrationRequired(
+            `Could not verify amplifier calibration: ${error.message}. Check or complete the Internal Testing amplifier calibration before starting a test.`
+          );
+          return;
+        }
+        if (!amplifierCalibration.calibrationLoaded) {
+          showAmplifierCalibrationRequired(
+            'Amplifier calibration is required before a test can run. Complete the 0–10 V sweep, then try again.'
+          );
+          return;
+        }
+        if (hasUndownloadedTest &&
+            !window.confirm('The previous test CSV has not been downloaded. Continue and replace that test data, or cancel to go back and download it first?')) {
+          showPage('measurements');
+          return;
+        }
+        const body = {
+          team: $('team').value,
+          object: $('object').value,
+          units: $('units').value,
+          startSpeed: Number($('startSpeed').value),
+          endSpeed: Number($('endSpeed').value),
+          speedIncrement: Number($('speedIncrement').value),
+          stabilizationSeconds: $('steadyStateTimeoutMode').value === 'never'
+            ? 0
+            : Number($('stabilizationSeconds').value),
+          tunnelSettleSeconds: Number($('tunnelSettleSeconds').value),
+          steadyStateErrorNewtons:
+            Number($('steadyStateError').value) *
+            forceUnitToNewtons($('units').value),
+          movingAverageWindowMs: Math.round(Number($('movingAverageWindow').value) * 1000),
+          steadyStateHoldSeconds: Number($('steadyStateHold').value),
+          sampleRate: Number($('sampleRate').value),
+        };
         testStateRevision++;
         const result = await requestJson(API.start, {
           method: 'POST',
@@ -1038,6 +1137,7 @@
         });
         testStateRevision++;
         setRunning(true);
+        updateTestProgress(result);
         hasUndownloadedTest = true;
         connectMeasurementSocket();
         showPage('measurements');
@@ -1045,7 +1145,11 @@
           ? 'Test started; hardware output is commanded but not measured.'
           : 'Test started in simulation; the fan is not being commanded.';
       } catch (error) {
-        showSetupError(`Could not start test: ${error.message}`);
+        if (error.message.includes('Amplifier calibration is required')) {
+          showAmplifierCalibrationRequired(error.message);
+        } else {
+          showSetupError(`Could not start test: ${error.message}`);
+        }
       } finally {
         startingTest = false;
         $('startBtn').disabled = running;
@@ -1064,9 +1168,38 @@
         testStateRevision++;
         setRunning(false);
         disconnectMeasurementSocket();
+        updateTestProgress(result);
         $('setupMessage').textContent = 'Test stopped. Results remain visible until the next test starts.';
       } catch (error) {
         $('setupMessage').textContent = `Could not stop test: ${error.message}`;
+      }
+    }
+
+    async function skipCurrentIncrement() {
+      const button = $('skipIncrementBtn');
+      button.disabled = true;
+      try {
+        testStateRevision++;
+        const result = await requestJson(API.skipIncrement, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        testStateRevision++;
+        setRunning(Boolean(result.running));
+        updateTestProgress(result);
+        if (!result.running) disconnectMeasurementSocket();
+        $('steadyStateTestStatus').textContent = result.running
+          ? 'Skipped to the next windspeed increment.'
+          : result.testCompleted
+            ? 'Final increment skipped; test complete.'
+            : 'Could not advance to the next increment; the test has stopped.';
+      } catch (error) {
+        $('steadyStateTestStatus').textContent =
+          `Could not skip the current increment: ${error.message}`;
+        await refreshStatus();
+      } finally {
+        button.disabled = !running;
       }
     }
 
@@ -1200,11 +1333,14 @@
       const enabled = $('realtimeShowForce').checked;
       $('realtimeCalibratedForces').hidden = !enabled;
       $('realtimeAmplifierInputs').hidden = !enabled;
+      $('realtimeCalibrationStatus').hidden = !enabled;
       if (!enabled) {
         resetRealtimeCalibrationAverages();
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
         $('realtimeLiftAmplifierInput').textContent = '—';
         $('realtimeDragAmplifierInput').textContent = '—';
-        $('realtimeCalibrationStatus').textContent = 'Calibrated force display is off.';
+        $('realtimeCalibrationStatus').textContent = 'Additional information is hidden.';
         return;
       }
 
@@ -1216,48 +1352,17 @@
         $('realtimeLiftAmplifierInput').textContent = '—';
         $('realtimeDragAmplifierInput').textContent = '—';
         $('realtimeCalibrationStatus').textContent =
-          'Waiting for live readings and the selected calibration…';
+          'Waiting for live readings and amplifier calibration…';
         return;
       }
-      if (data.forceCalibrationReady === undefined ||
-          data.calibratedForceRequested === undefined) {
-        $('realtimeLiftAmplifierInput').textContent = 'NaN mV';
-        $('realtimeDragAmplifierInput').textContent = 'NaN mV';
+      if (data.liftAmplifierInputVolts === undefined ||
+          data.dragAmplifierInputVolts === undefined) {
+        $('realtimeLiftAmplifierInput').textContent = 'Unavailable';
+        $('realtimeDragAmplifierInput').textContent = 'Unavailable';
         $('realtimeLiftForce').textContent = '—';
         $('realtimeDragForce').textContent = '—';
         $('realtimeCalibrationStatus').textContent =
-          'The ESP32 firmware does not provide live calibration data. Update firmware as well as the filesystem image.';
-        return;
-      }
-      if (data.calibrationTeam !== ($('team').value || '') ||
-          data.calibrationObject !== $('object').value) {
-        resetRealtimeCalibrationAverages();
-        $('realtimeLiftAmplifierInput').textContent = '—';
-        $('realtimeDragAmplifierInput').textContent = '—';
-        $('realtimeLiftForce').textContent = '—';
-        $('realtimeDragForce').textContent = '—';
-        $('realtimeCalibrationStatus').textContent =
-          'Synchronizing the selected team and test object…';
-        return;
-      }
-      if (!data.calibrationTeam) {
-        resetRealtimeCalibrationAverages();
-        $('realtimeLiftAmplifierInput').textContent = '—';
-        $('realtimeDragAmplifierInput').textContent = '—';
-        $('realtimeLiftForce').textContent = '—';
-        $('realtimeDragForce').textContent = '—';
-        $('realtimeCalibrationStatus').textContent =
-          'Select a team in Test Setup before showing calibrated force.';
-        return;
-      }
-      if (!data.calibratedForceRequested) {
-        resetRealtimeCalibrationAverages();
-        $('realtimeLiftAmplifierInput').textContent = 'NaN mV';
-        $('realtimeDragAmplifierInput').textContent = 'NaN mV';
-        $('realtimeLiftForce').textContent = '—';
-        $('realtimeDragForce').textContent = '—';
-        $('realtimeCalibrationStatus').textContent =
-          'Waiting for the live calibration calculation…';
+          'The ESP32 firmware does not provide inferred amplifier inputs. Update firmware as well as the filesystem image.';
         return;
       }
 
@@ -1266,11 +1371,29 @@
       $('realtimeLiftAmplifierInput').textContent =
         Number.isFinite(realtimeAverages.lift)
           ? `${(realtimeAverages.lift * 1000).toFixed(3)} mV`
-          : 'NaN mV';
+          : 'Unavailable';
       $('realtimeDragAmplifierInput').textContent =
         Number.isFinite(realtimeAverages.drag)
           ? `${(realtimeAverages.drag * 1000).toFixed(3)} mV`
-          : 'NaN mV';
+          : 'Unavailable';
+
+      const selectedTeam = $('team').value || '';
+      const selectionMatches =
+        data.calibrationTeam === selectedTeam &&
+        data.calibrationObject === $('object').value;
+      const forceAvailable = selectionMatches &&
+        Boolean(data.forceCalibrationReady) &&
+        Boolean(data.calibratedForceRequested);
+      if (!forceAvailable) {
+        $('realtimeLiftForce').textContent = '—';
+        $('realtimeDragForce').textContent = '—';
+        $('realtimeCalibrationStatus').textContent = !selectedTeam
+          ? 'Inferred input is available without a team; select a team with calibration to display force.'
+          : selectionMatches
+            ? 'Inferred input is available; force calibration is not available for this team and object.'
+            : 'Inferred input is available; synchronizing the selected team and test object for force.';
+        return;
+      }
 
       const liftForceNewtons = realtimeAverages.liftForceNewtons;
       const dragForceNewtons = realtimeAverages.dragForceNewtons;
@@ -1291,7 +1414,7 @@
           dragIsValid ? '' : 'drag'
         ].filter(Boolean).join(' and ');
         $('realtimeCalibrationStatus').textContent =
-          `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration; ${unavailableChannels} returned a non-numeric result.`;
+            `Using ${data.calibrationTeam} · ${data.calibrationObject} calibration; ${unavailableChannels} force result is unavailable.`;
       }
     }
 
@@ -1308,9 +1431,7 @@
         data.calibrationObject
       ]);
       if (selection !== realtimeCalibrationAverageSelection) {
-        amplifierInputAverageSamples = { lift: [], drag: [] };
         calibratedForceAverageSamples = { lift: [], drag: [] };
-        lastRealtimeCalibrationSequence = null;
         realtimeCalibrationAverageSelection = selection;
       }
 
@@ -1318,13 +1439,21 @@
       if (data.sequence !== lastRealtimeCalibrationSequence) {
         lastRealtimeCalibrationSequence = data.sequence;
         ['lift', 'drag'].forEach(channel => {
-          const value = Number(data[`${channel}AmplifierInputVolts`]);
-          if (Number.isFinite(value)) {
-            amplifierInputAverageSamples[channel].push({ time: now, value });
+          const value = data[`${channel}AmplifierInputVolts`];
+          if (value !== null && value !== undefined &&
+              Number.isFinite(Number(value))) {
+            amplifierInputAverageSamples[channel].push({
+              time: now,
+              value: Number(value)
+            });
           }
           const force = data[`${channel}ForceNewtons`];
           if (force !== null && force !== undefined &&
-              Number.isFinite(Number(force))) {
+              Number.isFinite(Number(force)) &&
+              data.calibrationTeam === ($('team').value || '') &&
+              data.calibrationObject === $('object').value &&
+              data.forceCalibrationReady &&
+              data.calibratedForceRequested) {
             calibratedForceAverageSamples[channel].push({
               time: now,
               value: Number(force)
@@ -1341,7 +1470,7 @@
           inputSamples.shift();
         }
         averages[channel] = inputSamples.length > 0
-          ? inputSamples.reduce((sum, sample) => sum + sample.value, 0) /
+        ? inputSamples.reduce((sum, sample) => sum + Number(sample.value), 0) /
             inputSamples.length
           : NaN;
 
@@ -1378,15 +1507,30 @@
         return;
       }
       if (!running) setRunning(true);
+      updateTestProgress(data);
       if (data.liftRaw === null || data.dragRaw === null ||
           data.sampleSequence === lastSequence) return;
-      $('liftRaw').textContent = Number(data.liftRaw).toFixed(1);
-      $('dragRaw').textContent = Number(data.dragRaw).toFixed(1);
       $('adcSaturationNotice').hidden =
         Math.max(Math.abs(Number(data.liftRaw)), Math.abs(Number(data.dragRaw))) <
         32000;
-      $('liftVolts').textContent = Number(data.liftVolts).toFixed(6);
-      $('dragVolts').textContent = Number(data.dragVolts).toFixed(6);
+      const liftAmplifierInput =
+        data.liftAmplifierInputVolts === null ||
+        data.liftAmplifierInputVolts === undefined
+          ? NaN
+          : Number(data.liftAmplifierInputVolts);
+      const dragAmplifierInput =
+        data.dragAmplifierInputVolts === null ||
+        data.dragAmplifierInputVolts === undefined
+          ? NaN
+          : Number(data.dragAmplifierInputVolts);
+      $('liftAmplifierInput').textContent =
+        Number.isFinite(liftAmplifierInput)
+          ? liftAmplifierInput.toFixed(6)
+          : 'Unavailable';
+      $('dragAmplifierInput').textContent =
+        Number.isFinite(dragAmplifierInput)
+          ? dragAmplifierInput.toFixed(6)
+          : 'Unavailable';
       $('liftValue').textContent = displayForce(data.lift);
       $('dragValue').textContent = displayForce(data.drag);
       $('liftSteady').textContent = displayForce(data.steadyStateLift);
@@ -1397,12 +1541,22 @@
         : data.steadyState
           ? 'Steady state achieved for the current speed.'
           : 'Steady state not yet achieved for the current speed.';
-      $('liftUnit').textContent = data.lift === null ? 'Force unavailable · ADC counts shown' : 'Calibrated force';
-      $('dragUnit').textContent = data.drag === null ? 'Force unavailable · ADC counts shown' : 'Calibrated force';
+      $('liftUnit').textContent = data.lift === null
+        ? 'Force unavailable · check team calibration'
+        : 'Live calibrated force';
+      $('dragUnit').textContent = data.drag === null
+        ? 'Force unavailable · check team calibration'
+        : 'Live calibrated force';
       updateOverviewUnits();
       lastSequence = data.sampleSequence;
-      samples.push({ lift: Number(data.liftVolts) * 1000, drag: Number(data.dragVolts) * 1000 });
-      if (samples.length > 120) samples.shift();
+      if (Number.isFinite(liftAmplifierInput) &&
+          Number.isFinite(dragAmplifierInput)) {
+        samples.push({
+          lift: liftAmplifierInput * 1000,
+          drag: dragAmplifierInput * 1000
+        });
+        if (samples.length > 120) samples.shift();
+      }
       $('sampleCount').textContent = String(samples.length);
       if (redraw) drawChart();
     }
@@ -1491,6 +1645,7 @@
         $('overviewObject').textContent = status.running ? status.object : '—';
         if (revision === testStateRevision) {
           setRunning(Boolean(status.running));
+          updateTestProgress(status);
           if (status.running) connectMeasurementSocket();
           else disconnectMeasurementSocket();
         }
@@ -1519,13 +1674,13 @@
           : calibrationLoaded;
         $('forceStatus').textContent = forceReady ? 'Available' : 'Unavailable';
         $('amplifierCalibrationStatus').textContent =
-          `Hardcoded amplifier curves — lift: ${result.liftAmplifierCalibrationLoaded ? 'ready' : 'not configured'}; drag: ${result.dragAmplifierCalibrationLoaded ? 'ready' : 'not configured'}.`;
+          `Saved amplifier curves — lift: ${result.liftAmplifierCalibrationLoaded ? 'ready' : 'not configured'}; drag: ${result.dragAmplifierCalibrationLoaded ? 'ready' : 'not configured'}.`;
         $('calibrationTeam').textContent = result.team || 'No team selected';
         renderCalibrationRows(result.points || []);
         $('calibrationMessage').textContent = calibrationLoaded
           ? (forceReady
             ? `Calibration for ${object} loaded from ESP32 storage.`
-            : 'Load-cell points are saved, but force output is unavailable until both hardcoded amplifier curves are configured.')
+          : 'Load-cell points are saved, but force output is unavailable until both amplifier curves are calibrated.')
           : `No calibration is saved for ${object} on this team yet.`;
       } catch (error) {
         $('calibrationMessage').textContent = `Could not load calibration: ${error.message}`;
@@ -1544,7 +1699,7 @@
     function updateCalibrationModeUI() {
       const cascaded = currentCalibrationMode === 'cascaded';
       $('calibrationInstructions').textContent = cascaded
-        ? 'Enter the load-cell voltage before amplification for each known weight. During measurement, the hardcoded amplifier curve first converts ADS1115 output voltage back to amplifier input voltage; the team/object load-cell curve then converts that voltage to force.'
+        ? 'Enter the load-cell voltage before amplification for each known weight. During measurement, the saved amplifier curve converts ADS1115 output voltage back to amplifier input voltage; the team/object load-cell curve then converts that voltage to force.'
         : 'Enter the ADS1115-measured amplifier output voltage for each known weight. This single curve calibrates the complete load-cell and amplifier system directly to force.';
       $('calibrationLiftHeader').textContent = cascaded
         ? 'Lift pre-amplifier input (V)'
@@ -1983,7 +2138,7 @@
         const forceReady = Boolean(result.forceCalibrationReady);
         $('calibrationMessage').textContent = forceReady
           ? `Saved ${result.pointCount} ${currentCalibrationMode} calibration points for ${result.team} / ${$('object').value} on the ESP32.`
-          : `Saved ${result.pointCount} load-cell points. Force output remains unavailable until both hardcoded amplifier curves are configured.`;
+          : `Saved ${result.pointCount} load-cell points. Force output remains unavailable until both amplifier curves are calibrated.`;
         $('calibrationStatus').textContent = 'Loaded';
         $('overviewCalibration').textContent = 'Loaded';
         $('forceStatus').textContent = forceReady ? 'Available' : 'Unavailable';
@@ -2001,6 +2156,64 @@
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    async function downloadAllCalibrationData() {
+      try {
+        const data = await requestJson(API.calibrationData, {
+          cache: 'no-store'
+        });
+        const amplifier = data.amplifierCalibration;
+        if (!Array.isArray(data.teams) || !amplifier ||
+            !Array.isArray(amplifier.lift) ||
+            !Array.isArray(amplifier.drag) ||
+            typeof amplifier.inputOffsetMillivolts !== 'number' ||
+            !Number.isFinite(amplifier.inputOffsetMillivolts)) {
+          throw new Error('ESP32 response is missing global amplifier calibration curves or offset.');
+        }
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        downloadBlob(
+          new Blob([JSON.stringify(data, null, 2)], {
+            type: 'application/json;charset=utf-8'
+          }),
+          `calibration-backup-${timestamp}.json`
+        );
+        $('calibrationMessage').textContent =
+          `Saved a backup of ${data.teams.length} teams and global amplifier curves and offset.`;
+      } catch (error) {
+        $('calibrationMessage').textContent =
+          `Could not save calibration backup: ${error.message}`;
+      }
+    }
+
+    async function importAllCalibrationData(input) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      try {
+        const data = JSON.parse(await file.text());
+        if (data.schemaVersion !== 1 || !Array.isArray(data.teams) ||
+            !data.amplifierCalibration) {
+          throw new Error('This is not a supported calibration backup file.');
+        }
+        if (!window.confirm(
+          `Load calibration data from "${file.name}"? Matching team names will be overwritten; teams not in the file will be kept.`
+        )) return;
+        const result = await requestJson(API.calibrationData, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        await refreshTeams();
+        await refreshCalibration();
+        await refreshAmplifierCalibration();
+        $('calibrationMessage').textContent =
+          `Imported ${result.importedTeamCount} teams. Existing teams not listed in the file were preserved.`;
+      } catch (error) {
+        $('calibrationMessage').textContent =
+          `Could not load calibration backup: ${error.message}`;
+      } finally {
+        input.value = '';
+      }
     }
 
     async function exportCSV() {
@@ -2135,7 +2348,7 @@
       context.translate(12, pad.top + plotHeight / 2);
       context.rotate(-Math.PI / 2);
       context.textAlign = 'center';
-      context.fillText('Voltage (mV)', 0, 0);
+      context.fillText('Inferred input (mV)', 0, 0);
       context.restore();
       context.textAlign = 'center';
       context.fillText('Sample sequence', pad.left + plotWidth / 2, height - 5);
@@ -2242,6 +2455,7 @@
     updateCalibrationModeUI();
     renderCalibrationRows();
     updateSteadyStateToleranceUnit();
+    updateSteadyStateTimeoutMode();
     updateMeasurementVisibility();
     window.addEventListener('load', () => {
       dashboardFullyLoaded = true;
