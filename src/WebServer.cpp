@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <AsyncJson.h>
 #include <ESPAsyncWebServer.h>
 #include <SPIFFS.h>
 #include <WiFi.h>
@@ -81,15 +82,7 @@ struct TestSample {
   bool dragCalibrated;
 };
 
-struct CsvStreamState {
-  std::shared_ptr<const TestSample> samples;
-  size_t sampleCount = 0;
-  TestSettings settings;
-  String pending;
-  size_t nextSample = 0;
-  bool sampleLimitReached = false;
-  bool testRunning = false;
-};
+
 
 constexpr size_t MaxStartRequestBytes = 1024;
 
@@ -102,6 +95,7 @@ struct StartRequestBody {
 constexpr size_t MaxTeams = 20;
 constexpr size_t MaxTeamNameLength = 32;
 constexpr size_t MaxCalibrationPoints = 51;
+constexpr size_t MaxObjectCalibrationRows = 2 * MaxCalibrationPoints;
 constexpr size_t MaxMovingAverageSamples = 500;
 constexpr size_t MaxOneSecondSamples = Config::MaxLoggingSampleRateHz;
 constexpr size_t MaxCalibrationBackupBytes = 262144;
@@ -163,6 +157,27 @@ struct IncrementResult {
   float drag;
   IncrementOutcome outcome;
 };
+const char *incrementOutcomeLabel(IncrementOutcome outcome) {
+  switch (outcome) {
+    case IncrementOutcome::Steady: return "Steady";
+    case IncrementOutcome::TimedOut: return "Timed out";
+    case IncrementOutcome::Skipped: return "Skipped";
+  }
+  return "";
+}
+
+struct CsvStreamState {
+  std::shared_ptr<const TestSample> samples;
+  size_t sampleCount = 0;
+  IncrementResult increments[MaxSpeedIncrements + 1];
+  size_t incrementCount = 0;
+  size_t nextIncrement = 0;
+  size_t nextSample = 0;
+  bool setupWritten = false;
+  String setup;
+  String pending;
+};
+
 IncrementResult incrementResults[MaxSpeedIncrements + 1];
 uint32_t incrementResultCount = 0;
 uint32_t lastAdvanceAttemptAt = 0;
@@ -449,26 +464,44 @@ bool validCalibrationMode(const String &mode) {
   return mode == "standard" || mode == "cascaded";
 }
 
+bool hasCalibrationChannel(const std::vector<CalibrationPoint> &points,
+                           bool lift) {
+  for (const CalibrationPoint &point : points) {
+    if (!isnan(lift ? point.liftVolts : point.dragVolts)) return true;
+  }
+  return false;
+}
+
 bool fitCalibrationLine(const std::vector<CalibrationPoint> &points, bool lift,
                         CalibrationLine &line) {
-  if (points.size() < 2) return false;
+  size_t count = 0;
+  float minWeight = INFINITY;
+  float maxWeight = -INFINITY;
 
   double meanWeight = 0.0;
   double meanVoltage = 0.0;
   for (const CalibrationPoint &point : points) {
     const double voltage = lift ? point.liftVolts : point.dragVolts;
-    if (!isfinite(point.weightGrams) || !isfinite(voltage)) return false;
+    if (isnan(voltage)) continue;
+    if (!isfinite(point.weightGrams) || !isfinite(voltage) ||
+        fabs(voltage) > 10.0) return false;
+    ++count;
+    minWeight = fminf(minWeight, point.weightGrams);
+    maxWeight = fmaxf(maxWeight, point.weightGrams);
     meanWeight += point.weightGrams;
     meanVoltage += voltage;
   }
-  meanWeight /= points.size();
-  meanVoltage /= points.size();
+  if (count < 2 || count > MaxCalibrationPoints ||
+      minWeight > 0.0f || maxWeight < 0.0f) return false;
+  meanWeight /= count;
+  meanVoltage /= count;
 
   double weightVariance = 0.0;
   double weightVoltageCovariance = 0.0;
   for (const CalibrationPoint &point : points) {
     const double weightDelta = point.weightGrams - meanWeight;
     const double voltage = lift ? point.liftVolts : point.dragVolts;
+    if (isnan(voltage)) continue;
     weightVariance += weightDelta * weightDelta;
     weightVoltageCovariance +=
         weightDelta * (voltage - meanVoltage);
@@ -482,25 +515,15 @@ bool fitCalibrationLine(const std::vector<CalibrationPoint> &points, bool lift,
 }
 
 bool validCalibration(const std::vector<CalibrationPoint> &points) {
-  if (points.size() < 2 || points.size() > MaxCalibrationPoints) {
-    return false;
-  }
-  float minimumWeight = INFINITY;
-  float maximumWeight = -INFINITY;
+  if (points.empty() || points.size() > MaxObjectCalibrationRows) return false;
   for (const CalibrationPoint &point : points) {
-    if (!isfinite(point.weightGrams) || !isfinite(point.liftVolts) ||
-        !isfinite(point.dragVolts) || fabsf(point.liftVolts) > 10.0f ||
-        fabsf(point.dragVolts) > 10.0f) {
-      return false;
-    }
-    minimumWeight = fminf(minimumWeight, point.weightGrams);
-    maximumWeight = fmaxf(maximumWeight, point.weightGrams);
+    if (isnan(point.liftVolts) && isnan(point.dragVolts)) return false;
   }
-  CalibrationLine liftLine;
-  CalibrationLine dragLine;
-  return minimumWeight <= 0.0f && maximumWeight >= 0.0f &&
-         fitCalibrationLine(points, true, liftLine) &&
-         fitCalibrationLine(points, false, dragLine);
+  CalibrationLine line;
+  return (!hasCalibrationChannel(points, true) ||
+          fitCalibrationLine(points, true, line)) &&
+         (!hasCalibrationChannel(points, false) ||
+          fitCalibrationLine(points, false, line));
 }
 
 bool validAmplifierCalibration(const AmplifierCalibration::Point *points,
@@ -539,9 +562,10 @@ bool forceCalibrationReady(const TeamRecord *team, const String &object) {
       calibrationForObject(*team, object);
   if (points == nullptr || !validCalibration(*points)) return false;
   const String mode = calibrationModeForObject(*team, object);
-  if (mode == "standard") return true;
-  return mode == "cascaded" && amplifierCalibrationLoaded(true) &&
-         amplifierCalibrationLoaded(false);
+  return mode == "standard" ||
+         (mode == "cascaded" &&
+          ((hasCalibrationChannel(*points, true) && amplifierCalibrationLoaded(true)) ||
+           (hasCalibrationChannel(*points, false) && amplifierCalibrationLoaded(false))));
 }
 
 bool writeStationData(const std::vector<TeamRecord> &records,
@@ -842,7 +866,7 @@ bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
 
 float calibratedForceFromVoltage(
     const std::vector<CalibrationPoint> &points, float voltage, bool lift) {
-  if (!isfinite(voltage) || !validCalibration(points)) return NAN;
+  if (!isfinite(voltage)) return NAN;
   CalibrationLine line;
   if (!fitCalibrationLine(points, lift, line)) return NAN;
   const double grams = (voltage - line.intercept) / line.slope;
@@ -855,7 +879,7 @@ float calibratedForceNewtons(const TeamRecord *team, const String &object,
   if (team == nullptr || !isfinite(adcOutputVolts)) return NAN;
   const std::vector<CalibrationPoint> *points =
       calibrationForObject(*team, object);
-  if (points == nullptr || !validCalibration(*points)) return NAN;
+  if (points == nullptr) return NAN;
 
   float calibrationVoltage = adcOutputVolts;
   const String mode = calibrationModeForObject(*team, object);
@@ -1801,6 +1825,8 @@ void handleCalibration(AsyncWebServerRequest *request) {
   response["calibrationLoaded"] =
       points != nullptr && validCalibration(*points);
   response["forceCalibrationReady"] = forceCalibrationReady(team, object);
+  response["liftCalibrationLoaded"] = points && hasCalibrationChannel(*points, true);
+  response["dragCalibrationLoaded"] = points && hasCalibrationChannel(*points, false);
   response["liftAmplifierCalibrationLoaded"] =
       amplifierCalibrationLoaded(true);
   response["dragAmplifierCalibrationLoaded"] =
@@ -1818,59 +1844,50 @@ void handleCalibration(AsyncWebServerRequest *request) {
   sendJson(request, 200, response);
 }
 
-void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
-                           size_t length, size_t index, size_t total) {
-  if (index != 0 || length != total || total > 8192) {
-    sendError(request, 400, "Invalid or oversized request body");
-    return;
-  }
-  JsonDocument document;
-  if (deserializeJson(document, body, length)) {
-    sendError(request, 400, "Request body must be valid JSON");
-    return;
-  }
-
+void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document) {
   const String object = document["object"] | "";
   const String mode = document["mode"] | "standard";
-  JsonArrayConst entries = document["points"].as<JsonArrayConst>();
+  const String channels = document["channels"] | "both";
+  const String expectedTeam = document["team"] | "";
+  const bool copySaved = document["copySavedToOtherObject"] | false;
+  const bool saveLift = channels == "lift" || channels == "both";
+  const bool saveDrag = channels == "drag" || channels == "both";
   if (!validCalibrationObject(object) ||
-      !validCalibrationMode(mode) ||
-      entries.isNull()) {
-    sendError(request, 400,
-              "Select a valid calibration mode and provide calibration entries");
-    return;
-  }
-  if (entries.size() < 2 || entries.size() > MaxCalibrationPoints) {
-    sendError(request, 400,
-              "Calibration table must contain 2 to 51 weight points");
+      (!copySaved && (!validCalibrationMode(mode) || (!saveLift && !saveDrag)))) {
+    sendError(request, 400, "Select a valid object, calibration method and channel");
     return;
   }
 
   std::vector<CalibrationPoint> points;
-  points.reserve(entries.size());
-  for (JsonObjectConst entry : entries) {
-    const float weight = entry["weightGrams"] | NAN;
-    const float liftVolts = entry["liftVolts"] | NAN;
-    const float dragVolts = entry["dragVolts"] | NAN;
-    if (!isfinite(weight)) {
-      sendError(request, 400, "Calibration table weights must be finite");
+  if (!copySaved) {
+    JsonArrayConst entries = document["points"].as<JsonArrayConst>();
+    if (entries.size() < 2 || entries.size() > MaxObjectCalibrationRows) {
+      sendError(request, 400, "Enter between 2 and 51 points per selected channel");
       return;
     }
-    points.push_back({weight, liftVolts, dragVolts});
-  }
-  if (!validCalibration(points)) {
-    sendError(request, 400,
-              "Calibration weights must bracket zero, voltages must be within range, and each channel must vary.");
-    return;
+    points.reserve(entries.size());
+    for (JsonObjectConst entry : entries) {
+      points.push_back({entry["weightGrams"] | NAN,
+                        saveLift ? (entry["liftVolts"] | NAN) : NAN,
+                        saveDrag ? (entry["dragVolts"] | NAN) : NAN});
+    }
+    CalibrationLine line;
+    if (!validCalibration(points) ||
+        (saveLift && !fitCalibrationLine(points, true, line)) ||
+        (saveDrag && !fitCalibrationLine(points, false, line))) {
+      sendError(request, 400,
+                "Each selected channel needs 2 to 51 varying voltage readings within range, with weights spanning zero.");
+      return;
+    }
   }
 
   if (!lockState()) {
     sendError(request, 503, "Calibration state is unavailable");
     return;
   }
-  if (testRunning) {
+  if (testRunning || (!expectedTeam.isEmpty() && expectedTeam != currentTeam)) {
     unlockState();
-    sendError(request, 409, "Stop the test before changing calibration");
+    sendError(request, 409, "End any active test and verify the selected team before changing calibration.");
     return;
   }
   std::vector<TeamRecord> updatedTeams = teams;
@@ -1886,32 +1903,62 @@ void handleSaveCalibration(AsyncWebServerRequest *request, uint8_t *body,
     sendError(request, 409, "Create or select a team before calibrating");
     return;
   }
-  std::vector<CalibrationPoint> *objectCalibration =
-      calibrationForObject(*updated, object);
-  if (objectCalibration == nullptr) {
-    unlockState();
-    sendError(request, 400, "Select a supported test object");
-    return;
+
+  const String destination = !copySaved ? object
+      : object == "NACA 4424" ? "NACA 6412" : "NACA 4424";
+  const String savedMode = calibrationModeForObject(*updated, object);
+  auto &objectPoints = *calibrationForObject(*updated, object);
+  auto &destinationPoints = *calibrationForObject(*updated, destination);
+  if (copySaved) {
+    if (objectPoints.empty()) {
+      unlockState();
+      sendError(request, 409, "Save calibration for this object before syncing.");
+      return;
+    }
+    destinationPoints = objectPoints;
+  } else {
+    const bool keepOther = (!saveLift && hasCalibrationChannel(objectPoints, true)) ||
+                           (!saveDrag && hasCalibrationChannel(objectPoints, false));
+    if (keepOther && savedMode != mode) {
+      unlockState();
+      sendError(request, 409,
+                "Both channels on an object share a calibration method. Select Both to change the method.");
+      return;
+    }
+    if (keepOther) {
+      for (const CalibrationPoint &old : objectPoints) {
+        const float voltage = saveLift ? old.dragVolts : old.liftVolts;
+        if (isnan(voltage)) continue;
+        bool merged = false;
+        for (CalibrationPoint &point : points) {
+          float &other = saveLift ? point.dragVolts : point.liftVolts;
+          if (point.weightGrams == old.weightGrams && isnan(other)) {
+            other = voltage;
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) points.push_back({old.weightGrams,
+                                       saveLift ? NAN : voltage,
+                                       saveDrag ? NAN : voltage});
+      }
+    }
+    destinationPoints = std::move(points);
   }
-  *objectCalibration = points;
-  setCalibrationModeForObject(*updated, object, mode);
+  setCalibrationModeForObject(*updated, destination, copySaved ? savedMode : mode);
   if (!writeStationData(updatedTeams, currentTeam)) {
     unlockState();
     sendError(request, 500, "Could not save calibration data to ESP32 storage");
     return;
   }
-  teams = updatedTeams;
-  const String savedTeam = currentTeam;
-  const bool forceReady = forceCalibrationReady(findTeam(savedTeam), object);
-  unlockState();
-
   JsonDocument response;
-  response["team"] = savedTeam;
-  response["object"] = object;
-  response["mode"] = mode;
+  response["team"] = currentTeam;
+  response["object"] = destination;
+  response["mode"] = copySaved ? savedMode : mode;
   response["calibrationLoaded"] = true;
-  response["forceCalibrationReady"] = forceReady;
-  response["pointCount"] = points.size();
+  response["forceCalibrationReady"] = forceCalibrationReady(updated, destination);
+  teams.swap(updatedTeams);
+  unlockState();
   sendJson(request, 200, response);
 }
 
@@ -2183,9 +2230,9 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
         setCalibrationModeForObject(team, object, mode);
         if (pointsValue.is<JsonArrayConst>()) {
           const JsonArrayConst entries = pointsValue.as<JsonArrayConst>();
-          if (entries.size() > MaxCalibrationPoints) {
+          if (entries.size() > MaxObjectCalibrationRows) {
             sendError(request, 400,
-                      "An object calibration exceeds 51 points.");
+                      "An object calibration exceeds its point limit.");
             return;
           }
           for (JsonObjectConst entry : entries) {
@@ -2461,11 +2508,7 @@ void handleStatus(AsyncWebServerRequest *request) {
     row["speed"] = result.speed;
     if (isfinite(result.lift)) row["lift"] = result.lift;
     if (isfinite(result.drag)) row["drag"] = result.drag;
-    switch (result.outcome) {
-      case IncrementOutcome::Steady: row["outcome"] = "Steady"; break;
-      case IncrementOutcome::TimedOut: row["outcome"] = "Timed out"; break;
-      case IncrementOutcome::Skipped: row["outcome"] = "Skipped"; break;
-    }
+    row["outcome"] = incrementOutcomeLabel(result.outcome);
   }
   unlockState();
   response["wifiConnected"] = WiFi.status() == WL_CONNECTED;
@@ -2516,120 +2559,121 @@ String csvEscapeField(const String &value) {
   return escaped;
 }
 
+String csvNumber(float value, unsigned int decimals) {
+  return isfinite(value) ? String(value, decimals) : String();
+}
+
+bool nextTestCsvRow(CsvStreamState &stream) {
+  String fields[15];
+  if (!stream.setupWritten) {
+    stream.setupWritten = true;
+    fields[0] = "Setup";
+  } else if (stream.nextIncrement < stream.incrementCount) {
+    const IncrementResult &increment = stream.increments[stream.nextIncrement++];
+    fields[0] = "Increment";
+    fields[2] = csvNumber(increment.speed, 3);
+    fields[3] = incrementOutcomeLabel(increment.outcome);
+    fields[4] = csvNumber(increment.lift, 6);
+    fields[5] = csvNumber(increment.drag, 6);
+  } else if (stream.nextSample < stream.sampleCount) {
+    const TestSample &sample = stream.samples.get()[stream.nextSample++];
+    fields[0] = "Sample";
+    fields[1] = String(sample.elapsedMs);
+    fields[2] = csvNumber(sample.setpointMph, 3);
+    if (sample.liftEnabled) {
+      if (sample.liftCalibrated) fields[4] = csvNumber(sample.liftNewtons, 6);
+      fields[6] = csvNumber(sample.liftAdcRaw, 2);
+      fields[8] = csvNumber(sample.liftAdcVolts, 6);
+      fields[10] = csvNumber(sample.liftFilteredCounts, 2);
+      fields[12] = csvNumber(sample.liftFilteredVolts, 6);
+    }
+    if (sample.dragEnabled) {
+      if (sample.dragCalibrated) fields[5] = csvNumber(sample.dragNewtons, 6);
+      fields[7] = csvNumber(sample.dragAdcRaw, 2);
+      fields[9] = csvNumber(sample.dragAdcVolts, 6);
+      fields[11] = csvNumber(sample.dragFilteredCounts, 2);
+      fields[13] = csvNumber(sample.dragFilteredVolts, 6);
+    }
+    const bool calibrationLoaded =
+        (sample.liftEnabled || sample.dragEnabled) &&
+        (!sample.liftEnabled || sample.liftCalibrated) &&
+        (!sample.dragEnabled || sample.dragCalibrated);
+    fields[14] = calibrationLoaded ? "true" : "false";
+  } else {
+    return false;
+  }
+
+  for (const String &field : fields) {
+    stream.pending += field;
+    stream.pending += ',';
+  }
+  stream.pending += stream.setup;
+  return true;
+}
+
 void handleExport(AsyncWebServerRequest *request) {
-  std::shared_ptr<CsvStreamState> stream =
-      std::make_shared<CsvStreamState>();
+  auto stream = std::make_shared<CsvStreamState>();
   if (!lockState()) {
     sendError(request, 503, "Test data is unavailable");
     return;
   }
+  if (settings.team.isEmpty()) {
+    unlockState();
+    sendError(request, 404, "Start a test before downloading its CSV.");
+    return;
+  }
   stream->samples = testSamples;
   stream->sampleCount = testSampleCount;
-  stream->settings = settings;
-  stream->sampleLimitReached = testSamplesTruncated;
-  stream->testRunning = testRunning;
+  stream->incrementCount = incrementResultCount;
+  for (size_t index = 0; index < stream->incrementCount; ++index) {
+    stream->increments[index] = incrementResults[index];
+  }
+  const TestSettings test = settings;
+  const bool completed = testCompleted;
+  const bool truncated = testSamplesTruncated;
+  const char *runState = testRunning ? "Running" : completed ? "Complete" : "Stopped";
   unlockState();
 
+  const String setupFields[] = {
+      csvEscapeField(test.team), csvEscapeField(test.airfoil),
+      csvEscapeField(test.units), csvEscapeField(test.calibrationMode),
+      String(test.startSpeedMph, 3), String(test.endSpeedMph, 3),
+      String(test.speedIncrementMph, 3), String(test.tunnelSettleSeconds),
+      String(test.stabilizationSeconds),
+      test.stabilizationSeconds > 0 ? "Time limit" : "Never",
+      String(test.steadyStateErrorNewtons, 6), String(test.movingAverageWindowMs),
+      String(test.steadyStateHoldSeconds), String(test.sampleRateHz),
+      String(Config::ConfiguredLoadCellExcitationVolts, 2),
+      "A3 single-ended", "A0 single-ended", runState,
+      completed ? "true" : "false", truncated ? "true" : "false",
+      String(stream->sampleCount),
+  };
+  for (size_t index = 0; index < sizeof(setupFields) / sizeof(setupFields[0]); ++index) {
+    if (index > 0) stream->setup += ',';
+    stream->setup += setupFields[index];
+  }
+  stream->setup += "\r\n";
+
   stream->pending =
-      "elapsed_ms,team,test_object,force_display_units,calibration_mode,"
-      "configured_load_cell_excitation_v,signal_chain,lift_ads_input,"
-      "drag_ads_input,"
-      "start_speed_mph,end_speed_mph,speed_increment_mph,"
-      "steady_state_wait_limit_seconds,tunnel_settling_seconds,"
-      "steady_state_tolerance_n,moving_average_window_ms,"
-      "required_steady_state_seconds,logging_sample_rate_hz,"
-      "lift_adc_raw_counts,drag_adc_raw_counts,"
-      "lift_amplifier_output_raw_v,drag_amplifier_output_raw_v,"
+      "record_type,elapsed_ms,setpoint_speed_mph,increment_result,"
+      "lift_force_newtons,drag_force_newtons,lift_adc_raw_counts,"
+      "drag_adc_raw_counts,lift_amplifier_output_raw_v,drag_amplifier_output_raw_v,"
       "lift_adc_filtered_counts,drag_adc_filtered_counts,"
       "lift_amplifier_output_filtered_v,drag_amplifier_output_filtered_v,"
-      "lift_force_newtons,drag_force_newtons,calibration_loaded,"
-      "setpoint_speed_mph,run_complete,sample_buffer_truncated\r\n";
+      "calibration_loaded,team,test_object,force_display_units,calibration_mode,"
+      "start_speed_mph,end_speed_mph,speed_increment_mph,tunnel_settling_seconds,"
+      "steady_state_wait_limit_seconds,steady_state_wait_mode,steady_state_tolerance_n,"
+      "moving_average_window_ms,required_steady_state_seconds,logging_sample_rate_hz,"
+      "configured_load_cell_excitation_v,lift_ads_input,drag_ads_input,run_status,"
+      "run_complete,sample_buffer_truncated,samples_exported\r\n";
 
   AsyncWebServerResponse *response = request->beginChunkedResponse(
-      "text/csv",
+      "text/csv; charset=utf-8",
       [stream](uint8_t *buffer, size_t maxLength, size_t) -> size_t {
         size_t written = 0;
         while (written < maxLength) {
-          if (stream->pending.isEmpty()) {
-            if (stream->nextSample >= stream->sampleCount) {
-              break;
-            }
-            const TestSample &sample = stream->samples.get()[stream->nextSample++];
-            const TestSettings &test = stream->settings;
-            stream->pending = String(sample.elapsedMs);
-            auto appendValue = [&stream](const String &value) {
-              stream->pending += ',';
-              stream->pending += value;
-            };
-            auto appendText = [&stream](const String &value) {
-              stream->pending += ',';
-              stream->pending += csvEscapeField(value);
-            };
-            appendText(test.team);
-            appendText(test.airfoil);
-            appendText(test.units);
-            appendText(test.calibrationMode);
-            appendValue(String(Config::ConfiguredLoadCellExcitationVolts, 2));
-            appendText(
-                "Two load cells -> separate amplifiers -> ADS1115; common ground");
-            appendText("A3 single-ended (lift)");
-            appendText("A0 single-ended (drag)");
-            appendValue(String(test.startSpeedMph, 1));
-            appendValue(String(test.endSpeedMph, 1));
-            appendValue(String(test.speedIncrementMph, 1));
-            appendValue(String(test.stabilizationSeconds));
-            appendValue(String(test.tunnelSettleSeconds));
-            appendValue(String(test.steadyStateErrorNewtons, 6));
-            appendValue(String(test.movingAverageWindowMs));
-            appendValue(String(test.steadyStateHoldSeconds));
-            appendValue(String(test.sampleRateHz));
-            appendValue(sample.liftEnabled
-                            ? String(sample.liftAdcRaw, 2)
-                            : String(""));
-            appendValue(sample.dragEnabled
-                            ? String(sample.dragAdcRaw, 2)
-                            : String(""));
-            appendValue(sample.liftEnabled
-                            ? String(sample.liftAdcVolts, 6)
-                            : String(""));
-            appendValue(sample.dragEnabled
-                            ? String(sample.dragAdcVolts, 6)
-                            : String(""));
-            appendValue(sample.liftEnabled
-                            ? String(sample.liftFilteredCounts, 2)
-                            : String(""));
-            appendValue(sample.dragEnabled
-                            ? String(sample.dragFilteredCounts, 2)
-                            : String(""));
-            appendValue(sample.liftEnabled
-                            ? String(sample.liftFilteredVolts, 6)
-                            : String(""));
-            appendValue(sample.dragEnabled
-                            ? String(sample.dragFilteredVolts, 6)
-                            : String(""));
-            if (sample.liftEnabled && sample.liftCalibrated) {
-              appendValue(String(sample.liftNewtons, 6));
-            } else {
-              appendValue("");
-            }
-            if (sample.dragEnabled && sample.dragCalibrated) {
-              appendValue(String(sample.dragNewtons, 6));
-            } else {
-              appendValue("");
-            }
-            const bool calibrationLoaded =
-                (sample.liftEnabled || sample.dragEnabled) &&
-                (!sample.liftEnabled || sample.liftCalibrated) &&
-                (!sample.dragEnabled || sample.dragCalibrated);
-            appendValue(calibrationLoaded ? "true" : "false");
-            appendValue(String(sample.setpointMph, 1));
-            appendValue(stream->testRunning ? "false" : "true");
-            appendValue(stream->sampleLimitReached ? "true" : "false");
-            stream->pending += "\r\n";
-          }
-
-          const size_t count =
-              min(maxLength - written, stream->pending.length());
+          if (stream->pending.isEmpty() && !nextTestCsvRow(*stream)) break;
+          const size_t count = min(maxLength - written, stream->pending.length());
           memcpy(buffer + written, stream->pending.c_str(), count);
           stream->pending.remove(0, count);
           written += count;
@@ -2703,8 +2747,11 @@ void configureRoutes() {
             [](AsyncWebServerRequest *) {}, nullptr,
             handleCalibrationDataImport);
   server.on("/api/calibration", HTTP_GET, handleCalibration);
-  server.on("/api/calibration", HTTP_POST, [](AsyncWebServerRequest *) {},
-            nullptr, handleSaveCalibration);
+  auto *calibrationHandler =
+      new AsyncCallbackJsonWebHandler("/api/calibration", handleSaveCalibration);
+  calibrationHandler->setMethod(HTTP_POST);
+  calibrationHandler->setMaxContentLength(8192);
+  server.addHandler(calibrationHandler);
   server.on("/api/export.csv", HTTP_GET, handleExport);
 }
 }  // namespace

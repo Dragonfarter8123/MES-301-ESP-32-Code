@@ -71,10 +71,15 @@ supports two methods:
   values are stored internally as volts; the calibration table and its CSV
   export display them as millivolts.
 
-Select a team and object, then enter known weights that span zero. Entries may
-be in any order. The firmware fits a separate linear least-squares curve for
-each sensor and uses it to convert measured voltage to force; each channel
-must have varying calibration data. The load-cell curve is evaluated beyond
+Select a team and object, then choose **Both lift and drag**, **Lift only**, or
+**Drag only**. Enter 2–51 points per selected channel, with varying voltages
+and weights that span zero. The channels can use different weights, but share
+the object's calibration method. Saving a single channel preserves the other
+channel's saved calibration. Objects are independent by default; **Sync Saved
+Calibration to Other Object** explicitly copies the current object's saved
+calibration to the other object for the same team, replacing the destination.
+The firmware fits a separate linear least-squares curve for each sensor. The
+load-cell curve is evaluated beyond
 its measured voltage points instead of imposing a runtime range cutoff.
 Amplifier curves are acquired from the Internal Testing >
 Amplifier Calibration tab. With the H-6910 and tunnel hardware disconnected,
@@ -176,16 +181,15 @@ blank in the CSV. The steady-state display retains the most recently achieved
 value while the channel is waiting to stabilize at a new speed. Run Test also
 shows the current windspeed, progress, and the outcome of each finished
 increment, with the steady lift and drag values when available.
-Test CSV downloads use one header and one row per sample. Each row repeats
-test setup values—including the selected calibration mode—and includes raw
-and filtered ADC counts, raw and filtered amplifier-output voltages,
-calibrated lift/drag force in Newtons (blank when calibration is unavailable),
-display units, configured excitation, channels, and commanded speed setpoint.
-Fields for disabled channels are blank.
-The CSV has columns, not multiple worksheets, and does not claim a measured
-airflow speed.
-`run_complete` and `sample_buffer_truncated` flag an in-progress export or
-data exceeding the in-memory sample limit. The limit depends on available
+The test CSV uses one header. Filter `record_type` for **Setup**, **Increment**
+(steady, timed out, or skipped), or **Sample**. Test setup and run status
+are included even if no samples were logged. Sample rows include elapsed
+time, commanded speed (not measured airflow), raw and filtered ADC readings,
+and calibrated force in newtons. Increment rows contain the steady-state
+forces when available. Unavailable values are blank.
+`run_status` distinguishes running, stopped, and completed tests;
+`sample_buffer_truncated` flags when data exceeded the in-memory log limit.
+The limit depends on available
 ESP32 memory; if reached, CSV logging stops but the sweep and live steady-state
 measurements continue. Starting another test before
 downloading the previous test's CSV prompts for confirmation because starting

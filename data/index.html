@@ -374,7 +374,13 @@
           </div>
           <div class="notice" id="calibrationInstructions"></div>
           <div class="notice" id="amplifierCalibrationStatus"></div>
-          <div class="notice">Complete the weight and both voltage fields to add the next entry. Up to 51 entries are supported.</div>
+          <label for="calibrationChannels">Channels to calibrate</label>
+          <select id="calibrationChannels" onchange="updateCalibrationChannels()">
+            <option value="both">Both lift and drag</option>
+            <option value="lift">Lift only</option>
+            <option value="drag">Drag only</option>
+          </select>
+          <div class="notice">Use up to 51 points per channel. Leave a voltage blank if it was not measured at that weight.</div>
           <div id="standardCaptureControls">
             <label for="calibrationCaptureEntry">Fill voltage values for entry</label>
             <select id="calibrationCaptureEntry"></select>
@@ -389,7 +395,8 @@
           </div>
           <div class="muted" id="calibrationEntryCount" aria-live="polite"></div>
           <div class="actions" style="margin-top: 12px">
-            <button type="button" onclick="saveCalibration()">Save Calibration for Current Team</button>
+            <button type="button" onclick="saveCalibration()">Save Calibration for This Object</button>
+            <button type="button" onclick="syncObjectCalibration()">Sync Saved Calibration to Other Object</button>
             <button type="button" onclick="downloadCalibrationCSV()">Download Calibration CSV</button>
             <button type="button" onclick="downloadAllCalibrationData()">Save All Calibration Data</button>
             <button type="button" onclick="$('calibrationImportFile').click()">Load Calibration Data</button>
@@ -489,6 +496,7 @@
     };
     const $ = id => document.getElementById(id);
     const MaxCalibrationPoints = 51;
+    const MaxObjectCalibrationRows = 2 * MaxCalibrationPoints;
     const channelColors = (() => {
       const styles = getComputedStyle(document.documentElement);
       return {
@@ -1785,9 +1793,7 @@
         $('calibrationTeam').textContent = result.team || 'No team selected';
         renderCalibrationRows(result.points || []);
         $('calibrationMessage').textContent = calibrationLoaded
-          ? (forceReady
-            ? `Calibration for ${object} loaded from ESP32 storage.`
-          : 'Load-cell points are saved, but force output is unavailable until both amplifier curves are calibrated.')
+          ? `${object}: lift ${result.liftCalibrationLoaded ? 'calibrated' : 'not calibrated'}, drag ${result.dragCalibrationLoaded ? 'calibrated' : 'not calibrated'}.`
           : `No calibration is saved for ${object} on this team yet.`;
       } catch (error) {
         $('calibrationMessage').textContent = `Could not load calibration: ${error.message}`;
@@ -1902,9 +1908,19 @@
     }
 
     function calibrationRowIsComplete(row) {
-      return calibrationRowFields(row).every(input =>
-        input.value.trim() !== '' && Number.isFinite(Number(input.value))
-      );
+      const [weight, lift, drag] = calibrationRowFields(row);
+      const channels = $('calibrationChannels').value;
+      return weight.value !== '' &&
+        ((channels !== 'drag' && lift.value !== '') ||
+         (channels !== 'lift' && drag.value !== ''));
+    }
+
+    function updateCalibrationChannels() {
+      cancelCalibrationAverageCapture('Capture cancelled because the channels changed.');
+      const channels = $('calibrationChannels').value;
+      $('calibrationLiftHeader').hidden = channels === 'drag';
+      $('calibrationDragHeader').hidden = channels === 'lift';
+      updateCalibrationRowLabels();
     }
 
     function updateCalibrationCaptureEntries() {
@@ -1931,13 +1947,16 @@
       const rows = Array.from($('calibrationRows').rows);
       const completeCount = rows.filter(calibrationRowIsComplete).length;
       $('calibrationEntryCount').textContent =
-        `${completeCount} completed entr${completeCount === 1 ? 'y' : 'ies'} · ${rows.length} shown · maximum ${MaxCalibrationPoints}.`;
+        `${completeCount} completed entr${completeCount === 1 ? 'y' : 'ies'} · maximum ${MaxCalibrationPoints} per channel.`;
     }
 
     function updateCalibrationRowLabels() {
       const rows = Array.from($('calibrationRows').rows);
       rows.forEach((row, index) => {
         const fields = calibrationRowFields(row);
+        const channels = $('calibrationChannels').value;
+        fields[1].parentElement.hidden = channels === 'drag';
+        fields[2].parentElement.hidden = channels === 'lift';
         const weight = fields[0].value.trim() || `row ${index + 1}`;
         fields[0].setAttribute('aria-label', `Known weight for entry ${index + 1}`);
         const voltageKind = currentCalibrationMode === 'cascaded'
@@ -1959,8 +1978,8 @@
         currentCalibrationMode === 'cascaded' ? 1000 : 1;
       const values = [
         point ? String(point.weightGrams) : '',
-        point ? String(point.liftVolts * voltageDisplayScale) : '',
-        point ? String(point.dragVolts * voltageDisplayScale) : ''
+        point?.liftVolts == null ? '' : String(point.liftVolts * voltageDisplayScale),
+        point?.dragVolts == null ? '' : String(point.dragVolts * voltageDisplayScale)
       ];
       const fields = ['weight', 'liftVolts', 'dragVolts'];
       values.forEach((value, index) => {
@@ -1989,8 +2008,8 @@
     function renderCalibrationRows(savedPoints = []) {
       cancelCalibrationAverageCapture('Capture cancelled because the calibration table changed.');
       $('calibrationRows').replaceChildren();
-      savedPoints.slice(0, MaxCalibrationPoints).forEach(appendCalibrationRow);
-      if ($('calibrationRows').rows.length < MaxCalibrationPoints) {
+      savedPoints.slice(0, MaxObjectCalibrationRows).forEach(appendCalibrationRow);
+      if ($('calibrationRows').rows.length < MaxObjectCalibrationRows) {
         appendCalibrationRow();
       }
       updateCalibrationRowLabels();
@@ -2001,7 +2020,7 @@
       const rows = $('calibrationRows').rows;
       if (rows[rows.length - 1] === row &&
           calibrationRowIsComplete(row) &&
-          rows.length < MaxCalibrationPoints) {
+          rows.length < MaxObjectCalibrationRows) {
         appendCalibrationRow();
       }
     }
@@ -2011,7 +2030,7 @@
       row.remove();
       if ($('calibrationRows').rows.length === 0) appendCalibrationRow();
       const rows = $('calibrationRows').rows;
-      if (rows.length < MaxCalibrationPoints &&
+      if (rows.length < MaxObjectCalibrationRows &&
           calibrationRowIsComplete(rows[rows.length - 1])) {
         appendCalibrationRow();
       }
@@ -2046,12 +2065,11 @@
         return;
       }
       const fields = calibrationRowFields(row);
-      fields[1].value = String(capture.liftVoltsSum / capture.count);
-      fields[2].value = String(capture.dragVoltsSum / capture.count);
-      fields[1].dispatchEvent(new Event('input', { bubbles: true }));
-      fields[2].dispatchEvent(new Event('input', { bubbles: true }));
+      if (capture.lift) fields[1].value = String(capture.liftVoltsSum / capture.count);
+      if (capture.drag) fields[2].value = String(capture.dragVoltsSum / capture.count);
+      handleCalibrationRowInput(row);
       $('calibrationCaptureStatus').textContent =
-        `Filled entry ${capture.rowIndex + 1} with the one-second average of ${capture.count} paired readings.`;
+        `Filled entry ${capture.rowIndex + 1} with the one-second average of ${capture.count} readings.`;
       updateCalibrationRowLabels();
     }
 
@@ -2062,7 +2080,8 @@
 
     function handleCalibrationCaptureInput(capture, data) {
       if (capture !== calibrationAverageCapture) return;
-      if (!data.adsAvailable || !data.liftValid || !data.dragValid) {
+      if (!data.adsAvailable || (capture.lift && !data.liftValid) ||
+          (capture.drag && !data.dragValid)) {
         finishCalibrationAverageCapture(
           capture,
           data.adsError || 'Capture cancelled because ADS1115 readings are unavailable.'
@@ -2073,8 +2092,8 @@
       const liftVolts = Number(data.liftVolts);
       const dragVolts = Number(data.dragVolts);
       if (!Number.isFinite(sequence) ||
-          !Number.isFinite(liftVolts) ||
-          !Number.isFinite(dragVolts)) {
+          (capture.lift && (data.liftVolts == null || !Number.isFinite(liftVolts))) ||
+          (capture.drag && (data.dragVolts == null || !Number.isFinite(dragVolts)))) {
         finishCalibrationAverageCapture(
           capture,
           'Capture cancelled because a sensor reading was invalid.'
@@ -2091,8 +2110,8 @@
           'Collecting distinct ADS1115 readings for one second…';
       }
       if (time <= capture.endsAt) {
-        capture.liftVoltsSum += liftVolts;
-        capture.dragVoltsSum += dragVolts;
+        if (capture.lift) capture.liftVoltsSum += liftVolts;
+        if (capture.drag) capture.dragVoltsSum += dragVolts;
         capture.count++;
         if (capture.firstSampleAt === null) capture.firstSampleAt = time;
         capture.lastSampleAt = time;
@@ -2112,8 +2131,11 @@
           'Select a calibration entry before capturing.';
         return;
       }
+      const channels = $('calibrationChannels').value;
       const capture = {
         rowIndex,
+        lift: channels !== 'drag',
+        drag: channels !== 'lift',
         startedAt: null,
         endsAt: null,
         lastSequence: null,
@@ -2135,7 +2157,7 @@
         socket.addEventListener('open', () => {
           if (capture === calibrationAverageCapture) {
             $('calibrationCaptureStatus').textContent =
-              'Waiting for the first valid paired ADS1115 reading…';
+              'Waiting for the first valid ADS1115 reading…';
           }
         });
         socket.addEventListener('message', event => {
@@ -2179,63 +2201,64 @@
     }
 
     async function saveCalibration() {
-      if (!$('team').value) {
+      const team = $('team').value;
+      const object = $('calibrationObject').value;
+      const channels = $('calibrationChannels').value;
+      if (!team) {
         $('calibrationMessage').textContent = 'Create or select a team before saving calibration.';
         return;
       }
-      const rows = Array.from($('calibrationRows').rows);
       const points = [];
-      for (let index = 0; index < rows.length; index++) {
-        const fields = calibrationRowFields(rows[index]);
-        const values = fields.map(input => input.value.trim());
-        if (index === rows.length - 1 && values.every(value => value === '')) {
-          continue;
-        }
-        if (values.some(value => value === '' || !Number.isFinite(Number(value)))) {
-          fields.find(input => input.value.trim() === '')?.focus();
+      const scale = currentCalibrationMode === 'cascaded' ? 0.001 : 1;
+      for (const row of $('calibrationRows').rows) {
+        const [weight, lift, drag] = calibrationRowFields(row).map(input => input.value);
+        const useLift = channels !== 'drag' && lift !== '';
+        const useDrag = channels !== 'lift' && drag !== '';
+        if (!useLift && !useDrag && (weight === '' || lift !== '' || drag !== '')) continue;
+        if (weight === '' || (!useLift && !useDrag)) {
           $('calibrationMessage').textContent =
-            `Complete or remove calibration entry ${index + 1} before saving.`;
+            `Complete or remove calibration entry ${row.rowIndex} before saving.`;
           return;
         }
-        const voltageStorageScale =
-          currentCalibrationMode === 'cascaded' ? 0.001 : 1;
         points.push({
-          weightGrams: Number(values[0]),
-          liftVolts: Number(values[1]) * voltageStorageScale,
-          dragVolts: Number(values[2]) * voltageStorageScale
+          weightGrams: Number(weight),
+          liftVolts: useLift ? Number(lift) * scale : null,
+          dragVolts: useDrag ? Number(drag) * scale : null
         });
-      }
-      if (points.length < 2) {
-        $('calibrationMessage').textContent =
-          'Enter at least two complete calibration entries.';
-        return;
-      }
-      const weights = points.map(point => point.weightGrams);
-      if (Math.min(...weights) > 0 || Math.max(...weights) < 0) {
-        $('calibrationMessage').textContent =
-          'Calibration weights must span zero.';
-        return;
       }
       try {
-        const result = await requestJson(API.calibration, {
+        await requestJson(API.calibration, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            object: $('object').value,
-            mode: currentCalibrationMode,
-            points
-          })
+          body: JSON.stringify({ team, object, mode: currentCalibrationMode, channels, points })
         });
-        calibrationLoaded = Boolean(result.calibrationLoaded);
-        const forceReady = Boolean(result.forceCalibrationReady);
-        $('calibrationMessage').textContent = forceReady
-          ? `Saved ${result.pointCount} ${currentCalibrationMode} calibration points for ${result.team} / ${$('object').value} on the ESP32.`
-          : `Saved ${result.pointCount} load-cell points. Force output remains unavailable until both amplifier curves are calibrated.`;
-        $('calibrationStatus').textContent = 'Loaded';
-        $('overviewCalibration').textContent = 'Loaded';
-        $('forceStatus').textContent = forceReady ? 'Available' : 'Unavailable';
+        await refreshCalibration();
+        if ($('team').value === team && $('calibrationObject').value === object) {
+          $('calibrationMessage').textContent = `Saved calibration for ${team} / ${object}.`;
+        }
       } catch (error) {
         $('calibrationMessage').textContent = `Could not save calibration: ${error.message}`;
+      }
+    }
+
+    async function syncObjectCalibration() {
+      const team = $('team').value;
+      const object = $('calibrationObject').value;
+      const target = object === 'NACA 4424' ? 'NACA 6412' : 'NACA 4424';
+      if (!team) {
+        $('calibrationMessage').textContent = 'Select a team before syncing calibration.';
+        return;
+      }
+      if (!window.confirm(`Copy saved calibration from ${object} to ${target} for ${team}? This replaces the target calibration and does not copy unsaved edits.`)) return;
+      try {
+        await requestJson(API.calibration, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ team, object, copySavedToOtherObject: true })
+        });
+        $('calibrationMessage').textContent = `Copied saved calibration from ${object} to ${target}.`;
+      } catch (error) {
+        $('calibrationMessage').textContent = `Could not sync calibration: ${error.message}`;
       }
     }
 
@@ -2321,7 +2344,8 @@
       try {
         const response = await fetch(API.csv, { cache: 'no-store' });
         if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
+          const error = await response.json().catch(() => ({}));
+          throw new Error(error.error || `HTTP ${response.status}`);
         }
         downloadBlob(await response.blob(), 'wind-tunnel-data.csv');
         if (!running && revision === testStateRevision) {
@@ -2362,8 +2386,8 @@
             result.object || object,
             result.mode || 'standard',
             point.weightGrams,
-            result.mode === 'cascaded' ? point.liftVolts * 1000 : point.liftVolts,
-            result.mode === 'cascaded' ? point.dragVolts * 1000 : point.dragVolts
+            point.liftVolts == null ? '' : point.liftVolts * (result.mode === 'cascaded' ? 1000 : 1),
+            point.dragVolts == null ? '' : point.dragVolts * (result.mode === 'cascaded' ? 1000 : 1)
           ])
         ];
         const csv = rows
