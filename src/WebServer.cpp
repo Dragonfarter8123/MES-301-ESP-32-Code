@@ -60,6 +60,23 @@ struct ForceDisplayOffsets {
   float drag = 0.0f;
 };
 
+constexpr uint32_t ZeroCaptureDurationMs = 8000;
+struct ZeroCapture {
+  uint32_t id = 0;
+  uint32_t startedAt = 0;
+  uint32_t lastSampleAt = 0;
+  uint32_t lastSequence = 0;
+  uint32_t count = 0;
+  double liftSum = 0.0;
+  double dragSum = 0.0;
+  bool interrupted = false;
+  String team;
+  String object;
+  String channels;
+};
+ZeroCapture zeroCapture;
+uint32_t nextZeroCaptureId = 0;
+
 struct TeamRecord {
   String name;
   std::vector<CalibrationPoint> calibration4424;
@@ -1898,6 +1915,7 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   const String expectedTeam = document["team"] | "";
   const bool copySaved = document["copySavedToOtherObject"] | false;
   const bool zeroOffsets = document["zeroDisplayOffsets"] | false;
+  const uint32_t captureId = document["zeroCaptureId"] | 0U;
   const bool manualOffsets = document["displayOffsets"].is<JsonObject>();
   const bool saveOffsets = zeroOffsets || manualOffsets;
   const float liftOffset = document["displayOffsets"]["lift"] | NAN;
@@ -1951,6 +1969,35 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
     sendError(request, 409, "End any active test and verify the selected team before changing calibration.");
     return;
   }
+  if (zeroOffsets && captureId == 0) {
+    if (currentTeam.isEmpty()) {
+      unlockState();
+      sendError(request, 409, "Select a team before setting zero.");
+      return;
+    }
+    const MeasurementValues values = getMeasurementValues();
+    if (!isAdsConnected() || !values.hasSample ||
+        millis() - values.sampledAtMs > 1000U) {
+      unlockState();
+      sendError(request, 503, "Wait for fresh load-cell readings before setting zero.");
+      return;
+    }
+    zeroCapture = ZeroCapture{};
+    if (++nextZeroCaptureId == 0) ++nextZeroCaptureId;
+    zeroCapture.id = nextZeroCaptureId;
+    zeroCapture.startedAt = millis();
+    zeroCapture.lastSampleAt = zeroCapture.startedAt;
+    zeroCapture.lastSequence = values.sequence;
+    zeroCapture.team = currentTeam;
+    zeroCapture.object = object;
+    zeroCapture.channels = channels;
+    JsonDocument response;
+    response["zeroCaptureId"] = zeroCapture.id;
+    response["captureDurationMs"] = ZeroCaptureDurationMs;
+    unlockState();
+    sendJson(request, 200, response);
+    return;
+  }
   std::vector<TeamRecord> updatedTeams = teams;
   TeamRecord *updated = nullptr;
   for (TeamRecord &team : updatedTeams) {
@@ -1971,17 +2018,26 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   auto &objectPoints = *calibrationForObject(*updated, object);
   auto &destinationPoints = *calibrationForObject(*updated, destination);
   if (zeroOffsets) {
-    const MeasurementValues values = getMeasurementValues();
-    if (!isAdsConnected() || !values.hasSample ||
-        millis() - values.sampledAtMs > 1000U) {
+    const uint32_t elapsed = millis() - zeroCapture.startedAt;
+    if (captureId != zeroCapture.id || zeroCapture.team != currentTeam ||
+        zeroCapture.object != object || zeroCapture.channels != channels ||
+        elapsed < ZeroCaptureDurationMs || elapsed > ZeroCaptureDurationMs + 15000U) {
       unlockState();
-      sendError(request, 503, "Wait for fresh load-cell readings before setting zero.");
+      sendError(request, 409, "Zero capture is not ready or has expired. Try Set Zero again.");
+      return;
+    }
+    if (zeroCapture.interrupted || zeroCapture.count < 20 ||
+        zeroCapture.lastSampleAt - zeroCapture.startedAt < ZeroCaptureDurationMs - 1000U) {
+      unlockState();
+      sendError(request, 503, "Not enough continuous load-cell readings to set zero. Try again.");
       return;
     }
     const float liftForce = saveLift
-        ? calibratedForceNewtons(updated, object, values.liftVolts, true) : 0.0f;
+        ? calibratedForceNewtons(updated, object,
+              zeroCapture.liftSum / zeroCapture.count, true) : 0.0f;
     const float dragForce = saveDrag
-        ? calibratedForceNewtons(updated, object, values.dragVolts, false) : 0.0f;
+        ? calibratedForceNewtons(updated, object,
+              zeroCapture.dragSum / zeroCapture.count, false) : 0.0f;
     if (!isfinite(liftForce) || !isfinite(dragForce)) {
       unlockState();
       sendError(request, 409, "Calibrate the selected channels before setting zero.");
@@ -2047,6 +2103,7 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   response["calibrationLoaded"] = !destinationPoints.empty();
   writeDisplayOffsets(response.as<JsonObject>(), displayOffsetsForObject(updated, destination));
   response["forceCalibrationReady"] = forceCalibrationReady(updated, destination);
+  if (zeroOffsets) zeroCapture.id = 0;
   teams.swap(updatedTeams);
   unlockState();
   sendJson(request, 200, response);
@@ -2906,6 +2963,19 @@ void updateWebServer() {
   }
 
   const MeasurementValues values = getMeasurementValues();
+  const uint32_t captureNow = millis();
+  if (zeroCapture.id != 0 && captureNow - zeroCapture.startedAt < ZeroCaptureDurationMs) {
+    if (testRunning || !values.hasSample || !isAdsConnected() ||
+        captureNow - zeroCapture.lastSampleAt > 1000U) {
+      zeroCapture.interrupted = true;
+    } else if (!zeroCapture.interrupted && values.sequence != zeroCapture.lastSequence) {
+      zeroCapture.lastSequence = values.sequence;
+      zeroCapture.lastSampleAt = values.sampledAtMs;
+      zeroCapture.liftSum += values.liftVolts;
+      zeroCapture.dragSum += values.dragVolts;
+      ++zeroCapture.count;
+    }
+  }
   const bool activeChannels = settings.showLift || settings.showDrag;
   const uint32_t maxSampleAgeMs =
       max(1000U, (3000U + settings.sampleRateHz - 1U) /

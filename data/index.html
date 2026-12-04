@@ -409,7 +409,7 @@
           <div class="message" id="calibrationMessage" role="status"></div>
           <h3>Force display offsets</h3>
           <p class="muted">Added to displayed force for this team and object. Calibration curves, steady-state checks, and exported data are unchanged.</p>
-          <p class="muted">With the tunnel stopped and the sensors at the no-load baseline, use <strong>Set Zero</strong> to save the current reading as 0 gf for the channels selected above.</p>
+          <p class="muted">With the tunnel stopped, use <strong>Set Zero</strong> and leave the sensors unloaded for the full 8-second average. Set zero again after changing a calibration used for force conversion.</p>
           <div class="form-grid two">
             <div>
               <label for="liftDisplayOffset">Lift offset (<span id="liftDisplayOffsetUnit">N</span>)</label>
@@ -2314,16 +2314,27 @@
       const newtonsPerUnit = forceUnitToNewtons(displayOffsetUnit);
       if (setZero) zeroButton.disabled = true;
       try {
-        const result = await requestJson(API.calibration, {
+        const postOffsets = body => requestJson(API.calibration, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(setZero
-            ? { team, object, channels, zeroDisplayOffsets: true }
-            : { team, object, displayOffsets: {
+          body: JSON.stringify(body)
+        });
+        let result;
+        if (setZero) {
+          const request = { team, object, channels, zeroDisplayOffsets: true };
+          const capture = await postOffsets(request);
+          if (!capture.zeroCaptureId || !capture.captureDurationMs) {
+            throw new Error('The ESP32 did not start a zero capture.');
+          }
+          message.textContent = `Averaging unloaded readings for ${capture.captureDurationMs / 1000} seconds…`;
+          await new Promise(resolve => setTimeout(resolve, capture.captureDurationMs));
+          result = await postOffsets({ ...request, zeroCaptureId: capture.zeroCaptureId });
+        } else {
+          result = await postOffsets({ team, object, displayOffsets: {
             lift: lift.valueAsNumber * newtonsPerUnit,
             drag: drag.valueAsNumber * newtonsPerUnit
-          } })
-        });
+          } });
+        }
         if ($('team').value === team && $('calibrationObject').value === object) {
           if (setZero) {
             const currentScale = forceUnitToNewtons(displayOffsetUnit);
