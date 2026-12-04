@@ -61,7 +61,7 @@ struct CalibrationLine {
   double intercept = 0.0;
 };
 
-constexpr uint32_t ZeroCaptureDurationMs = 8000;
+constexpr uint32_t ZeroCaptureDurationMs = 5000;
 struct ZeroCapture {
   uint32_t id = 0;
   uint32_t startedAt = 0;
@@ -614,8 +614,6 @@ const AmplifierCalibration::Point *amplifierCalibrationPoints(
 }
 
 bool amplifierCalibrationLoaded(bool lift);
-bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
-                                  float &inputVolts);
 
 bool forceCalibrationReady(const TeamRecord *team, const String &object) {
   if (team == nullptr) return false;
@@ -908,54 +906,67 @@ bool amplifierCalibrationLoaded(bool lift) {
   return fitAmplifierLine(points, count, polynomial);
 }
 
-bool amplifierInputVoltageFromAdc(float adcOutputVolts, bool lift,
-                                  float &inputVolts) {
-  if (!isfinite(adcOutputVolts)) return false;
+struct ForceVoltage {
+  float adcVolts;
+  double inferredVolts = NAN;
+  double inputPerOutput = NAN;
+  double inputAtZeroOutput = NAN;
+
+  explicit ForceVoltage(float adcVolts) : adcVolts(adcVolts) {}
+};
+
+ForceVoltage inferForceVoltage(float adcVolts, bool lift) {
+  ForceVoltage voltage(adcVolts);
+  if (!isfinite(adcVolts)) return voltage;
   size_t count = 0;
   const AmplifierCalibration::Point *points =
       amplifierCalibrationPoints(lift, count);
   CalibrationPolynomial polynomial;
-  if (!fitAmplifierLine(points, count, polynomial)) return false;
+  if (!fitAmplifierLine(points, count, polynomial)) return voltage;
 
   const double slope =
       polynomial.coefficients[1] / polynomial.scale;
   const double offset =
       polynomial.coefficients[0] - slope * polynomial.center;
   if (!isfinite(slope) || fabs(slope) < 1e-12 || !isfinite(offset)) {
-    return false;
+    return voltage;
   }
-  inputVolts = static_cast<float>((adcOutputVolts - offset) / slope);
-  inputVolts += amplifierInputOffsetVolts;
-  return isfinite(inputVolts);
-}
-
-float calibratedForceFromVoltage(
-    const std::vector<CalibrationPoint> &points, float voltage, bool lift) {
-  if (!isfinite(voltage)) return NAN;
-  CalibrationLine line;
-  if (!fitCalibrationLine(points, lift, line)) return NAN;
-  const double grams = (voltage - line.intercept) / line.slope;
-  if (!isfinite(grams)) return NAN;
-  return static_cast<float>(grams * 0.00980665);
+  voltage.inputPerOutput = 1.0 / slope;
+  voltage.inputAtZeroOutput = amplifierInputOffsetVolts - offset / slope;
+  voltage.inferredVolts = adcVolts * voltage.inputPerOutput + voltage.inputAtZeroOutput;
+  return voltage;
 }
 
 float calibratedForceNewtons(const TeamRecord *team, const String &object,
-                             const MeasurementValues &values, bool lift) {
-  const float adcOutputVolts = lift ? values.liftVolts : values.dragVolts;
-  if (team == nullptr || !isfinite(adcOutputVolts)) return NAN;
+                             const ForceVoltage &voltage, bool lift) {
+  if (team == nullptr) return NAN;
   const std::vector<CalibrationPoint> *points =
       calibrationForObject(*team, object);
-  if (points == nullptr) return NAN;
+  CalibrationLine line;
+  if (points == nullptr || !fitCalibrationLine(*points, lift, line)) return NAN;
 
-  float calibrationVoltage = adcOutputVolts;
   const String mode = calibrationModeForObject(*team, object);
-  if (mode == "cascaded" &&
-      !amplifierInputVoltageFromAdc(adcOutputVolts, lift,
-                                    calibrationVoltage)) {
-    return NAN;
-  }
   if (mode != "standard" && mode != "cascaded") return NAN;
-  return calibratedForceFromVoltage(*points, calibrationVoltage, lift);
+  double forceVoltage = voltage.inferredVolts;
+  if (mode == "standard") {
+    if (isfinite(forceVoltage)) {
+      // Standard calibration records ADC output. Put its line on the same
+      // inferred input scale before evaluating it against the live voltage.
+      line.slope *= voltage.inputPerOutput;
+      line.intercept = line.intercept * voltage.inputPerOutput + voltage.inputAtZeroOutput;
+    } else {
+      forceVoltage = voltage.adcVolts;
+    }
+  }
+  const double grams = (forceVoltage - line.intercept) / line.slope;
+  return isfinite(grams) ? static_cast<float>(grams * 0.00980665) : NAN;
+}
+
+float zeroCaptureForceNewtons(const TeamRecord *team, const String &object,
+                              float adcVolts, bool lift) {
+  const ForceVoltage voltage = inferForceVoltage(adcVolts, lift);
+  if (!isfinite(voltage.inferredVolts)) return NAN;
+  return calibratedForceNewtons(team, object, voltage, lift);
 }
 bool lockState() {
   return stateMutex != nullptr &&
@@ -1639,6 +1650,7 @@ void handleSaveAmplifierInputOffset(AsyncWebServerRequest *request,
     return;
   }
   amplifierInputOffsetVolts = offsetVolts;
+  zeroCapture.interrupted = true;
   unlockState();
 
   JsonDocument response;
@@ -1722,6 +1734,7 @@ void handleSaveAmplifierCalibration(AsyncWebServerRequest *request,
   }
   liftAmplifierCalibration = liftPoints;
   dragAmplifierCalibration = dragPoints;
+  zeroCapture.interrupted = true;
   unlockState();
 
   JsonDocument response;
@@ -1778,8 +1791,8 @@ void broadcastRealtimeInputs() {
   bool calculateCalibratedForce = false;
   float liftForceNewtons = NAN;
   float dragForceNewtons = NAN;
-  float liftAmplifierInputVolts = NAN;
-  float dragAmplifierInputVolts = NAN;
+  double liftAmplifierInputVolts = NAN;
+  double dragAmplifierInputVolts = NAN;
   ForceDisplayOffsets offsets;
   if (lockState()) {
     calibrationTeam =
@@ -1789,20 +1802,21 @@ void broadcastRealtimeInputs() {
     forceCalibrationReadyForRealtime =
         forceCalibrationReady(team, calibrationObject);
     forceDisplayRequested = realtimeForceEnabled;
-    amplifierInputVoltageFromAdc(
-        readings.lift.volts, true, liftAmplifierInputVolts);
-    amplifierInputVoltageFromAdc(
-        readings.drag.volts, false, dragAmplifierInputVolts);
     const MeasurementValues values = getMeasurementValues();
-    calculateCalibratedForce = realtimeForceEnabled &&
-        forceCalibrationReadyForRealtime && values.hasSample &&
+    const bool fresh = adsAvailable && values.hasSample &&
         millis() - values.sampledAtMs <= 1000U;
+    const ForceVoltage liftVoltage = inferForceVoltage(fresh ? values.liftVolts : NAN, true);
+    const ForceVoltage dragVoltage = inferForceVoltage(fresh ? values.dragVolts : NAN, false);
+    liftAmplifierInputVolts = liftVoltage.inferredVolts;
+    dragAmplifierInputVolts = dragVoltage.inferredVolts;
+    calculateCalibratedForce = realtimeForceEnabled &&
+        forceCalibrationReadyForRealtime && fresh;
     if (calculateCalibratedForce) {
       offsets = displayOffsetsForObject(team, calibrationObject);
       liftForceNewtons = calibratedForceNewtons(
-          team, calibrationObject, values, true) + offsets.lift;
+          team, calibrationObject, liftVoltage, true) + offsets.lift;
       dragForceNewtons = calibratedForceNewtons(
-          team, calibrationObject, values, false) + offsets.drag;
+          team, calibrationObject, dragVoltage, false) + offsets.drag;
     }
     unlockState();
   }
@@ -1994,10 +2008,10 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
       return;
     }
     const TeamRecord *team = findTeam(currentTeam);
-    if ((saveLift && !isfinite(calibratedForceNewtons(team, object, values, true))) ||
-        (saveDrag && !isfinite(calibratedForceNewtons(team, object, values, false)))) {
+    if ((saveLift && !isfinite(zeroCaptureForceNewtons(team, object, values.liftVolts, true))) ||
+        (saveDrag && !isfinite(zeroCaptureForceNewtons(team, object, values.dragVolts, false)))) {
       unlockState();
-      sendError(request, 409, "Calibrate the selected channels before setting zero.");
+      sendError(request, 409, "The selected channels need valid amplifier and force calibration before setting zero.");
       return;
     }
     zeroCapture = ZeroCapture{};
@@ -2047,7 +2061,7 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
     if (zeroCapture.interrupted || zeroCapture.count < 20 ||
         zeroCapture.lastSampleAt - zeroCapture.startedAt < ZeroCaptureDurationMs - 1000U) {
       unlockState();
-      sendError(request, 503, "Not enough continuous load-cell readings to set zero. Try again.");
+      sendError(request, 503, "Zero capture was interrupted or did not receive enough readings. Try again.");
       return;
     }
     ForceDisplayOffsets &offsets = displayOffsetsForObject(*updated, object);
@@ -2111,6 +2125,8 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   writeDisplayOffsets(response.as<JsonObject>(), displayOffsetsForObject(updated, destination));
   response["forceCalibrationReady"] = forceCalibrationReady(updated, destination);
   if (zeroOffsets) zeroCapture.id = 0;
+  if (!saveOffsets && zeroCapture.team == currentTeam &&
+      zeroCapture.object == destination) zeroCapture.interrupted = true;
   teams.swap(updatedTeams);
   unlockState();
   sendJson(request, 200, response);
@@ -2547,6 +2563,7 @@ void handleCalibrationDataImportBody(AsyncWebServerRequest *request,
   liftAmplifierCalibration = importedLift;
   dragAmplifierCalibration = importedDrag;
   amplifierInputOffsetVolts = inputOffsetVolts;
+  zeroCapture.interrupted = true;
   unlockState();
 
   JsonDocument response;
@@ -3028,9 +3045,9 @@ void updateWebServer() {
       // Capture calibrated force before the saved tare is applied, so setting
       // zero again replaces the tare rather than adding another correction.
       const float lift = zeroCapture.channels != "drag"
-          ? calibratedForceNewtons(team, zeroCapture.object, values, true) : 0.0f;
+          ? zeroCaptureForceNewtons(team, zeroCapture.object, values.liftVolts, true) : 0.0f;
       const float drag = zeroCapture.channels != "lift"
-          ? calibratedForceNewtons(team, zeroCapture.object, values, false) : 0.0f;
+          ? zeroCaptureForceNewtons(team, zeroCapture.object, values.dragVolts, false) : 0.0f;
       if (!isfinite(lift) || !isfinite(drag)) {
         zeroCapture.interrupted = true;
       } else {
@@ -3079,13 +3096,15 @@ void updateWebServer() {
     const TeamRecord *team = findTeam(settings.team);
     const bool liftEnabled = settings.showLift;
     const bool dragEnabled = settings.showDrag;
+    const ForceVoltage liftVoltage = inferForceVoltage(liftEnabled ? values.liftVolts : NAN, true);
+    const ForceVoltage dragVoltage = inferForceVoltage(dragEnabled ? values.dragVolts : NAN, false);
     const float liftInstant =
         liftEnabled && team != nullptr
-            ? calibratedForceNewtons(team, settings.airfoil, values, true)
+            ? calibratedForceNewtons(team, settings.airfoil, liftVoltage, true)
             : NAN;
     const float dragInstant =
         dragEnabled && team != nullptr
-            ? calibratedForceNewtons(team, settings.airfoil, values, false)
+            ? calibratedForceNewtons(team, settings.airfoil, dragVoltage, false)
             : NAN;
     const bool liftCalibrated = isfinite(liftInstant);
     const bool dragCalibrated = isfinite(dragInstant);
@@ -3103,14 +3122,6 @@ void updateWebServer() {
         (liftEnabled || dragEnabled) &&
         (!liftEnabled || liftCalibrated) &&
         (!dragEnabled || dragCalibrated);
-    float liftAmplifierInputVolts = NAN;
-    float dragAmplifierInputVolts = NAN;
-    const bool liftAmplifierInputAvailable = liftEnabled &&
-        amplifierInputVoltageFromAdc(values.liftVolts, true,
-                                     liftAmplifierInputVolts);
-    const bool dragAmplifierInputAvailable = dragEnabled &&
-        amplifierInputVoltageFromAdc(values.dragVolts, false,
-                                     dragAmplifierInputVolts);
     if (liftEnabled) {
       if (!liftCalibrated) {
         resetSteadyStateWindow(liftSteadyState);
@@ -3182,13 +3193,13 @@ void updateWebServer() {
         measurement["dragRaw"] = nullptr;
         measurement["dragVolts"] = nullptr;
       }
-      if (liftAmplifierInputAvailable) {
-        measurement["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
+      if (isfinite(liftVoltage.inferredVolts)) {
+        measurement["liftAmplifierInputVolts"] = liftVoltage.inferredVolts;
       } else {
         measurement["liftAmplifierInputVolts"] = nullptr;
       }
-      if (dragAmplifierInputAvailable) {
-        measurement["dragAmplifierInputVolts"] = dragAmplifierInputVolts;
+      if (isfinite(dragVoltage.inferredVolts)) {
+        measurement["dragAmplifierInputVolts"] = dragVoltage.inferredVolts;
       } else {
         measurement["dragAmplifierInputVolts"] = nullptr;
       }

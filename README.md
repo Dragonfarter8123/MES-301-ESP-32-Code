@@ -173,6 +173,9 @@ missing or the curve calculation is invalid. Both measurement groups are
 entirely hidden when the checkbox is off. The Overview card has an independent
 force-unit selector for grams-force, newtons, or pounds-force. These display
 choices do not change calibration data or test calculations.
+**Set Zero** averages five seconds of force calculated from the same filtered,
+inferred amplifier-input voltages. It saves the negative average as the
+display offset for each selected channel without changing the curves or CSV.
 The **Run Test** page shows a trailing one-second average of calibrated force
 for each enabled channel, whether or not that channel is currently steady.
 Lift and drag steady-state calculations are independent; an unchecked channel
