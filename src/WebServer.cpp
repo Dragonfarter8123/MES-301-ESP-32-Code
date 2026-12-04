@@ -365,6 +365,12 @@ void addTestProgress(JsonDocument &response, const TestSettings &current,
                      bool running, bool hasData, bool completed) {
   response["running"] = running;
   response["setpoint"] = current.setpointMph;
+  const float targetRpm = mphToRPM(current.setpointMph);
+  if (isfinite(targetRpm)) {
+    response["testTargetRpm"] = targetRpm;
+  } else {
+    response["testTargetRpm"] = nullptr;
+  }
   response["startSpeed"] = current.startSpeedMph;
   response["endSpeed"] = current.endSpeedMph;
   response["speedIncrement"] = current.speedIncrementMph;

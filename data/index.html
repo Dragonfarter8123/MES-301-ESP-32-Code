@@ -181,8 +181,12 @@
             <span class="drag" id="dragLegend">Drag force</span>
           </div>
           <div class="setpoint">
-            <strong>Current windspeed:</strong>
+            <strong>Target windspeed:</strong>
             <span class="setpoint-value" id="currentTestSpeed">—</span>
+          </div>
+          <div class="setpoint">
+            <strong>Estimated fan speed at DAC target:</strong>
+            <span class="setpoint-value" id="currentTestRpm">—</span>
           </div>
           <div class="setpoint">
             <div class="rows">
@@ -1006,6 +1010,7 @@
       $('sampleCount').textContent = '0';
       renderIncrementResults([]);
       $('currentTestSpeed').textContent = '—';
+      $('currentTestRpm').textContent = '—';
       $('testProgressLabel').textContent = '—';
       $('testProgress').value = 0;
       $('skipIncrementBtn').hidden = true;
@@ -1062,6 +1067,7 @@
       const speed = Number(data.setpoint);
       if (!testHasProgress || !Number.isFinite(speed)) {
         $('currentTestSpeed').textContent = '—';
+        $('currentTestRpm').textContent = '—';
         $('testProgressLabel').textContent = '—';
         $('testProgress').value = 0;
         return;
@@ -1074,6 +1080,10 @@
       );
       const complete = Boolean(data.testCompleted);
       $('currentTestSpeed').textContent = `${speed.toFixed(1)} mph`;
+      const rpm = data.testTargetRpm;
+      $('currentTestRpm').textContent = Number.isFinite(rpm)
+        ? `${Math.round(rpm)} RPM`
+        : 'Unavailable';
       $('testProgress').value = complete
         ? 100
         : (currentStep / totalSteps) * 100;
