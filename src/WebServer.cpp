@@ -41,7 +41,7 @@ struct TestSettings {
   String team;
   String airfoil = "NACA 4424";
   String calibrationMode = "standard";
-  String units = "N";
+  String units = "g";
 };
 
 struct CalibrationPoint {
@@ -1169,7 +1169,7 @@ void addTunnelStatus(JsonDocument &response) {
 bool validStartSettings(JsonDocument &document, TestSettings &result) {
   const char *team = document["team"] | "";
   const char *airfoil = document["object"] | "";
-  const char *units = document["units"] | "N";
+  const char *units = document["units"] | "g";
   const float startSpeed = document["startSpeed"] | -1.0f;
   const float endSpeed = document["endSpeed"] | -1.0f;
   const float speedIncrement = document["speedIncrement"] | -1.0f;
@@ -2032,6 +2032,8 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
       sendError(request, 503, "Not enough continuous load-cell readings to set zero. Try again.");
       return;
     }
+    // The force conversion is linear, so converting the mean ADC voltage
+    // gives the mean un-tared force shown in Real-Time Measurement.
     const float liftForce = saveLift
         ? calibratedForceNewtons(updated, object,
               zeroCapture.liftSum / zeroCapture.count, true) : 0.0f;
@@ -2971,8 +2973,8 @@ void updateWebServer() {
     } else if (!zeroCapture.interrupted && values.sequence != zeroCapture.lastSequence) {
       zeroCapture.lastSequence = values.sequence;
       zeroCapture.lastSampleAt = values.sampledAtMs;
-      zeroCapture.liftSum += values.liftVolts;
-      zeroCapture.dragSum += values.dragVolts;
+      zeroCapture.liftSum += values.liftAdcVolts;
+      zeroCapture.dragSum += values.dragAdcVolts;
       ++zeroCapture.count;
     }
   }

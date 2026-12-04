@@ -132,7 +132,7 @@
             <span class="value">
               <select id="overviewUnits" aria-label="Overview force units" onchange="synchronizeForceDisplayUnits('overviewUnits')">
                 <option value="N">Newtons (N)</option>
-                <option value="g">Grams-force (gf)</option>
+                <option value="g" selected>Grams-force (gf)</option>
                 <option value="lbf">Pounds-force (lbf)</option>
               </select>
             </span>
@@ -231,7 +231,7 @@
             </div>
             <div>
               <label for="units">Force display units</label>
-              <select id="units" onchange="synchronizeForceDisplayUnits('units')"><option value="N">Newtons (N)</option><option value="lbf">Pounds-force (lbf)</option><option value="g">Grams-force (g)</option></select>
+              <select id="units" onchange="synchronizeForceDisplayUnits('units')"><option value="N">Newtons (N)</option><option value="lbf">Pounds-force (lbf)</option><option value="g" selected>Grams-force (gf)</option></select>
             </div>
           </div>
           <div class="form-grid" style="margin-top: 14px">
@@ -409,7 +409,7 @@
           <div class="message" id="calibrationMessage" role="status"></div>
           <h3>Force display offsets</h3>
           <p class="muted">Added to displayed force for this team and object. Calibration curves, steady-state checks, and exported data are unchanged.</p>
-          <p class="muted">With the tunnel stopped, use <strong>Set Zero</strong> and leave the sensors unloaded for the full 8-second average. Set zero again after changing a calibration used for force conversion.</p>
+          <p class="muted">With the tunnel stopped and the sensors unloaded, <strong>Set Zero</strong> uses an 8-second average of the calibrated force from Real-Time Measurement. Set zero again after changing a calibration used for force conversion.</p>
           <div class="form-grid two">
             <div>
               <label for="liftDisplayOffset">Lift offset (<span id="liftDisplayOffsetUnit">N</span>)</label>
