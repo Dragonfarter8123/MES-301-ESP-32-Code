@@ -1897,7 +1897,9 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   const String channels = document["channels"] | "both";
   const String expectedTeam = document["team"] | "";
   const bool copySaved = document["copySavedToOtherObject"] | false;
-  const bool saveOffsets = document["displayOffsets"].is<JsonObject>();
+  const bool zeroOffsets = document["zeroDisplayOffsets"] | false;
+  const bool manualOffsets = document["displayOffsets"].is<JsonObject>();
+  const bool saveOffsets = zeroOffsets || manualOffsets;
   const float liftOffset = document["displayOffsets"]["lift"] | NAN;
   const float dragOffset = document["displayOffsets"]["drag"] | NAN;
   const bool saveLift = channels == "lift" || channels == "both";
@@ -1908,7 +1910,11 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
     sendError(request, 400, "Select a valid object, calibration method and channel");
     return;
   }
-  if (saveOffsets && (copySaved || !isfinite(liftOffset) || !isfinite(dragOffset))) {
+  if (zeroOffsets && (copySaved || manualOffsets || (!saveLift && !saveDrag))) {
+    sendError(request, 400, "Select Lift, Drag, or Both to set zero.");
+    return;
+  }
+  if (manualOffsets && (copySaved || !isfinite(liftOffset) || !isfinite(dragOffset))) {
     sendError(request, 400, "Enter a finite display offset in newtons for each channel.");
     return;
   }
@@ -1964,7 +1970,27 @@ void handleSaveCalibration(AsyncWebServerRequest *request, JsonVariant &document
   const String savedMode = calibrationModeForObject(*updated, object);
   auto &objectPoints = *calibrationForObject(*updated, object);
   auto &destinationPoints = *calibrationForObject(*updated, destination);
-  if (saveOffsets) {
+  if (zeroOffsets) {
+    const MeasurementValues values = getMeasurementValues();
+    if (!isAdsConnected() || !values.hasSample ||
+        millis() - values.sampledAtMs > 1000U) {
+      unlockState();
+      sendError(request, 503, "Wait for fresh load-cell readings before setting zero.");
+      return;
+    }
+    const float liftForce = saveLift
+        ? calibratedForceNewtons(updated, object, values.liftVolts, true) : 0.0f;
+    const float dragForce = saveDrag
+        ? calibratedForceNewtons(updated, object, values.dragVolts, false) : 0.0f;
+    if (!isfinite(liftForce) || !isfinite(dragForce)) {
+      unlockState();
+      sendError(request, 409, "Calibrate the selected channels before setting zero.");
+      return;
+    }
+    ForceDisplayOffsets &offsets = displayOffsetsForObject(*updated, object);
+    if (saveLift) offsets.lift = -liftForce;
+    if (saveDrag) offsets.drag = -dragForce;
+  } else if (manualOffsets) {
     ForceDisplayOffsets &offsets = displayOffsetsForObject(*updated, object);
     offsets.lift = liftOffset;
     offsets.drag = dragOffset;

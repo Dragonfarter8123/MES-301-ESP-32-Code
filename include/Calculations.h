@@ -18,6 +18,7 @@ struct MeasurementValues {
   bool hasSample;
   bool calibrationLoaded;
   uint32_t sequence;
+  uint32_t sampledAtMs;
 };
 
 void initializeMeasurements();

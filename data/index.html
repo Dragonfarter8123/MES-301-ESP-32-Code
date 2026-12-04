@@ -409,17 +409,19 @@
           <div class="message" id="calibrationMessage" role="status"></div>
           <h3>Force display offsets</h3>
           <p class="muted">Added to displayed force for this team and object. Calibration curves, steady-state checks, and exported data are unchanged.</p>
+          <p class="muted">With the tunnel stopped and the sensors at the no-load baseline, use <strong>Set Zero</strong> to save the current reading as 0 gf for the channels selected above.</p>
           <div class="form-grid two">
             <div>
-              <label for="liftDisplayOffset">Lift offset (N)</label>
+              <label for="liftDisplayOffset">Lift offset (<span id="liftDisplayOffsetUnit">N</span>)</label>
               <input id="liftDisplayOffset" type="number" step="any" value="0" required>
             </div>
             <div>
-              <label for="dragDisplayOffset">Drag offset (N)</label>
+              <label for="dragDisplayOffset">Drag offset (<span id="dragDisplayOffsetUnit">N</span>)</label>
               <input id="dragDisplayOffset" type="number" step="any" value="0" required>
             </div>
           </div>
           <div class="actions">
+            <button type="button" id="setDisplayZero" onclick="saveDisplayOffsets(true)">Set Zero (0 gf)</button>
             <button type="button" onclick="copyDisplayOffset('liftDisplayOffset', 'dragDisplayOffset')">Copy Lift Offset to Drag</button>
             <button type="button" onclick="copyDisplayOffset('dragDisplayOffset', 'liftDisplayOffset')">Copy Drag Offset to Lift</button>
             <button type="button" onclick="saveDisplayOffsets()">Save Display Offsets</button>
@@ -1395,11 +1397,27 @@
       return 'N';
     }
 
+    let displayOffsetUnit = 'N';
+
+    function updateDisplayOffsetUnits() {
+      const unit = $('overviewUnits').value;
+      for (const id of ['liftDisplayOffset', 'dragDisplayOffset']) {
+        const input = $(id);
+        const value = input.valueAsNumber;
+        if (unit !== displayOffsetUnit && Number.isFinite(value)) {
+          input.value = value * forceUnitToNewtons(displayOffsetUnit) / forceUnitToNewtons(unit);
+        }
+        $(`${id}Unit`).textContent = forceUnitLabel(unit);
+      }
+      displayOffsetUnit = unit;
+    }
+
     function synchronizeForceDisplayUnits(sourceId) {
       const selectedUnit = $(sourceId).value;
       $(sourceId === 'overviewUnits' ? 'units' : 'overviewUnits').value =
         selectedUnit;
       updateSteadyStateToleranceUnit();
+      updateDisplayOffsetUnits();
       updateOverviewUnits();
       drawChart();
       renderRealtimeCalibratedForce();
@@ -1819,8 +1837,9 @@
         $('amplifierCalibrationStatus').textContent =
           `Saved amplifier curves — lift: ${result.liftAmplifierCalibrationLoaded ? 'ready' : 'not configured'}; drag: ${result.dragAmplifierCalibrationLoaded ? 'ready' : 'not configured'}.`;
         $('calibrationTeam').textContent = result.team || 'No team selected';
-        $('liftDisplayOffset').value = result.displayOffsets?.lift ?? 0;
-        $('dragDisplayOffset').value = result.displayOffsets?.drag ?? 0;
+        const newtonsPerUnit = forceUnitToNewtons(displayOffsetUnit);
+        $('liftDisplayOffset').value = (result.displayOffsets?.lift ?? 0) / newtonsPerUnit;
+        $('dragDisplayOffset').value = (result.displayOffsets?.drag ?? 0) / newtonsPerUnit;
         $('displayOffsetMessage').textContent = '';
         renderCalibrationRows(result.points || []);
         $('calibrationMessage').textContent = calibrationLoaded
@@ -2279,7 +2298,7 @@
       $('displayOffsetMessage').textContent = 'Offsets match. Save Display Offsets to apply them.';
     }
 
-    async function saveDisplayOffsets() {
+    async function saveDisplayOffsets(setZero = false) {
       const team = $('team').value;
       const object = $('calibrationObject').value;
       const message = $('displayOffsetMessage');
@@ -2289,21 +2308,36 @@
       }
       const lift = $('liftDisplayOffset');
       const drag = $('dragDisplayOffset');
-      if (!lift.reportValidity() || !drag.reportValidity()) return;
+      if (!setZero && (!lift.reportValidity() || !drag.reportValidity())) return;
+      const channels = $('calibrationChannels').value;
+      const zeroButton = $('setDisplayZero');
+      const newtonsPerUnit = forceUnitToNewtons(displayOffsetUnit);
+      if (setZero) zeroButton.disabled = true;
       try {
-        await requestJson(API.calibration, {
+        const result = await requestJson(API.calibration, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ team, object, displayOffsets: {
-            lift: lift.valueAsNumber,
-            drag: drag.valueAsNumber
+          body: JSON.stringify(setZero
+            ? { team, object, channels, zeroDisplayOffsets: true }
+            : { team, object, displayOffsets: {
+            lift: lift.valueAsNumber * newtonsPerUnit,
+            drag: drag.valueAsNumber * newtonsPerUnit
           } })
         });
         if ($('team').value === team && $('calibrationObject').value === object) {
-          message.textContent = 'Display offsets saved.';
+          if (setZero) {
+            const currentScale = forceUnitToNewtons(displayOffsetUnit);
+            if (channels !== 'drag') lift.value = result.displayOffsets.lift / currentScale;
+            if (channels !== 'lift') drag.value = result.displayOffsets.drag / currentScale;
+          }
+          message.textContent = setZero
+            ? 'Zero saved for the selected channels. This baseline will be used in Run Test.'
+            : 'Display offsets saved.';
         }
       } catch (error) {
-        message.textContent = `Could not save display offsets: ${error.message}`;
+        message.textContent = `Could not ${setZero ? 'set zero' : 'save display offsets'}: ${error.message}`;
+      } finally {
+        if (setZero) zeroButton.disabled = false;
       }
     }
 
@@ -2667,6 +2701,7 @@
     updateCalibrationModeUI();
     renderCalibrationRows();
     updateSteadyStateToleranceUnit();
+    updateDisplayOffsetUnits();
     updateSteadyStateTimeoutMode();
     updateMeasurementVisibility();
     window.addEventListener('load', () => {

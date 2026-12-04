@@ -112,6 +112,7 @@ void updateMeasurements() {
   next.dragVolts = dragVoltsFilter.add(input.drag.volts);
   next.hasSample = true;
   next.sequence = input.sequence;
+  next.sampledAtMs = millis();
   next.calibrationLoaded = calibrationLoaded;
   if (calibrationLoaded) {
     next.liftNewtons =
