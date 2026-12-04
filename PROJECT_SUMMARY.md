@@ -77,10 +77,10 @@ extrapolate beyond measured outputs; extrapolated readings are less reliable
 and should be checked against known loads.
 
 The default sweep is 21, 26, 31, and 36 mph. Each step waits for the configured
-tunnel settling time, then advances when calibrated readings meet the
-steady-state criteria or when the per-speed time limit expires. The limit can
-be set to Never, which waits for steady state indefinitely. A calibration is
-needed for force-based steady-state detection.
+tunnel settling time, then advances when enabled channels independently meet
+the steady-state criteria or when the per-speed time limit expires. The limit
+can be set to Never, which waits for steady state indefinitely. A calibration
+is needed for force-based steady-state detection.
 
 ## Current software configuration and recent progress
 
@@ -141,12 +141,11 @@ calibration while preserving the original Standard calibration path.
   indefinitely; Run Test displays current windspeed and increment progress
   and can skip the current increment.
   Optional amplifier-correction settings and derived correction columns have
-  been removed. Steady state compares every sliding force-average sub-window
-  against the full moving average. The sub-window defaults to one second; for
-  a full window of one second or less, it is one-fifth of that duration. The
-  Run Test page continues to show live force before steady state and charts
-  calibrated force (in the shared Overview/Test Setup unit selection) instead
-  of ADC counts or inferred input voltage.
+  been   removed. Each enabled channel independently compares its sliding force-
+  average sub-windows against its full moving average. The sub-window defaults
+  to one second; for a full window of one second or less, it is one-fifth of
+  that duration. Run Test displays trailing one-second force averages and
+  retains each channel's last achieved steady-state value.
 
 ## Version history and branch decision
 

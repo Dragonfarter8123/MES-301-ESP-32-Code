@@ -497,6 +497,8 @@
     let currentCalibrationMode = 'standard';
     let samples = [];
     let lastSequence = null;
+    let lastMeasurementReceivedAt = 0;
+    let channelPreferencesInitialized = false;
     let measurementSocket = null;
     let measurementReconnectTimer = null;
     let measurementSocketWanted = false;
@@ -934,13 +936,42 @@
     }
 
     function updateMeasurementVisibility() {
+      channelPreferencesInitialized = true;
       const showLift = $('showLift').checked;
       const showDrag = $('showDrag').checked;
       $('liftMeasure').hidden = !showLift;
       $('dragMeasure').hidden = !showDrag;
       $('liftLegend').hidden = !showLift;
       $('dragLegend').hidden = !showDrag;
+      if (!showLift) {
+        $('liftValue').textContent = '—';
+        $('liftUnit').textContent = 'Force unavailable';
+        $('liftAmplifierInput').textContent = '—';
+        $('liftSteady').textContent = '—';
+        if (latestTestMeasurement) latestTestMeasurement.lift = null;
+        samples.forEach(sample => { sample.lift = NaN; });
+      }
+      if (!showDrag) {
+        $('dragValue').textContent = '—';
+        $('dragUnit').textContent = 'Force unavailable';
+        $('dragAmplifierInput').textContent = '—';
+        $('dragSteady').textContent = '—';
+        if (latestTestMeasurement) latestTestMeasurement.drag = null;
+        samples.forEach(sample => { sample.drag = NaN; });
+      }
+      updateOverviewUnits();
+      sendMeasurementChannelPreferences();
       drawChart();
+    }
+
+    function sendMeasurementChannelPreferences() {
+      if (!measurementSocket || measurementSocket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      measurementSocket.send(JSON.stringify({
+        showLift: $('showLift').checked,
+        showDrag: $('showDrag').checked
+      }));
     }
 
     function clearMeasurements() {
@@ -966,6 +997,7 @@
       $('adcSaturationNotice').hidden = true;
       $('measurementState').textContent = 'No active test';
       $('steadyStateTestStatus').textContent = 'Steady state is evaluated during an active test.';
+      lastMeasurementReceivedAt = 0;
       drawChart();
     }
 
@@ -1108,6 +1140,8 @@
           movingAverageWindowMs: Math.round(Number($('movingAverageWindow').value) * 1000),
           steadyStateHoldSeconds: Number($('steadyStateHold').value),
           sampleRate: Number($('sampleRate').value),
+          showLift: $('showLift').checked,
+          showDrag: $('showDrag').checked,
         };
         testStateRevision++;
         const result = await requestJson(API.start, {
@@ -1119,6 +1153,7 @@
         setRunning(true);
         updateTestProgress(result);
         hasUndownloadedTest = true;
+        channelPreferencesInitialized = true;
         connectMeasurementSocket();
         showPage('measurements');
         $('steadyStateTestStatus').textContent =
@@ -1507,13 +1542,33 @@
         setRunning(false);
         return;
       }
+      lastMeasurementReceivedAt = Date.now();
       if (!running) setRunning(true);
       updateTestProgress(data);
-      if (data.liftRaw === null || data.dragRaw === null ||
-          data.sampleSequence === lastSequence) return;
+      if (data.controlError) {
+        $('measurementState').textContent =
+          `DAC increment retrying: ${data.controlError}`;
+      } else if (data.adsAvailable === false) {
+        $('measurementState').textContent =
+          `ADS1115 unavailable: ${data.adsError || 'waiting for reconnection'}`;
+      } else if (Number(data.sampleAgeMs) > 1500) {
+        $('measurementState').textContent = 'Waiting for new ADS1115 samples…';
+      } else if (measurementSocket &&
+                 measurementSocket.readyState === WebSocket.OPEN) {
+        $('measurementState').textContent = 'Test active · live socket';
+      }
+      if (data.sampleSequence === lastSequence ||
+          (data.liftRaw == null && data.dragRaw == null)) return;
+      const activeRawValues = [];
+      if ($('showLift').checked && data.liftRaw != null) {
+        activeRawValues.push(Number(data.liftRaw));
+      }
+      if ($('showDrag').checked && data.dragRaw != null) {
+        activeRawValues.push(Number(data.dragRaw));
+      }
       $('adcSaturationNotice').hidden =
-        Math.max(Math.abs(Number(data.liftRaw)), Math.abs(Number(data.dragRaw))) <
-        32000;
+        activeRawValues.length === 0 ||
+        Math.max(...activeRawValues.map(Math.abs)) < 32000;
       const liftAmplifierInput =
         data.liftAmplifierInputVolts === null ||
         data.liftAmplifierInputVolts === undefined
@@ -1525,36 +1580,53 @@
           ? NaN
           : Number(data.dragAmplifierInputVolts);
       $('liftAmplifierInput').textContent =
-        Number.isFinite(liftAmplifierInput)
+        $('showLift').checked && Number.isFinite(liftAmplifierInput)
           ? liftAmplifierInput.toFixed(6)
           : 'Unavailable';
       $('dragAmplifierInput').textContent =
-        Number.isFinite(dragAmplifierInput)
+        $('showDrag').checked && Number.isFinite(dragAmplifierInput)
           ? dragAmplifierInput.toFixed(6)
           : 'Unavailable';
-      $('liftValue').textContent = displayForce(data.lift);
-      $('dragValue').textContent = displayForce(data.drag);
-      $('liftSteady').textContent = displayForce(data.steadyStateLift);
-      $('dragSteady').textContent = displayForce(data.steadyStateDrag);
-      latestTestMeasurement = { lift: data.lift, drag: data.drag };
+      $('liftValue').textContent = $('showLift').checked
+        ? displayForce(data.lift)
+        : '—';
+      $('dragValue').textContent = $('showDrag').checked
+        ? displayForce(data.drag)
+        : '—';
+      $('liftSteady').textContent = $('showLift').checked
+        ? displayForce(data.steadyStateLift)
+        : '—';
+      $('dragSteady').textContent = $('showDrag').checked
+        ? displayForce(data.steadyStateDrag)
+        : '—';
+      latestTestMeasurement = {
+        lift: $('showLift').checked ? data.lift : null,
+        drag: $('showDrag').checked ? data.drag : null
+      };
       $('steadyStateTestStatus').textContent = data.settling
         ? `Waiting for the tunnel to settle at ${Number(data.setpoint).toFixed(1)} mph (${Number(data.settleRemainingSeconds).toFixed(1)} s remaining).`
         : data.steadyState
           ? 'Steady state achieved for the current speed.'
           : 'Steady state not yet achieved for the current speed.';
-      $('liftUnit').textContent = data.lift === null
-        ? 'Force unavailable · check team calibration'
-        : 'Live calibrated force';
-      $('dragUnit').textContent = data.drag === null
-        ? 'Force unavailable · check team calibration'
-        : 'Live calibrated force';
+      if ($('showLift').checked) {
+        $('liftUnit').textContent = data.lift === null
+          ? 'Force unavailable · check team calibration'
+          : 'Live calibrated force';
+      }
+      if ($('showDrag').checked) {
+        $('dragUnit').textContent = data.drag === null
+          ? 'Force unavailable · check team calibration'
+          : 'Live calibrated force';
+      }
       updateOverviewUnits();
       lastSequence = data.sampleSequence;
       samples.push({
-        lift: data.lift === null || data.lift === undefined
+        lift: !$('showLift').checked ||
+              data.lift === null || data.lift === undefined
           ? NaN
           : Number(data.lift),
-        drag: data.drag === null || data.drag === undefined
+        drag: !$('showDrag').checked ||
+              data.drag === null || data.drag === undefined
           ? NaN
           : Number(data.drag)
       });
@@ -1582,7 +1654,9 @@
       measurementSocket = socket;
       socket.addEventListener('open', () => {
         if (measurementSocket !== socket) return;
+        lastMeasurementReceivedAt = Date.now();
         if (running) $('measurementState').textContent = 'Test active · live socket';
+        sendMeasurementChannelPreferences();
       });
       socket.addEventListener('message', event => {
         if (measurementSocket !== socket) return;
@@ -1646,9 +1720,23 @@
         $('overviewTeam').textContent = status.team || '—';
         $('overviewObject').textContent = status.running ? status.object : '—';
         if (revision === testStateRevision) {
+          if (status.running && !channelPreferencesInitialized) {
+            $('showLift').checked = status.showLift !== false;
+            $('showDrag').checked = status.showDrag !== false;
+            updateMeasurementVisibility();
+          }
           setRunning(Boolean(status.running));
           updateTestProgress(status);
-          if (status.running) connectMeasurementSocket();
+          if (status.running) {
+            connectMeasurementSocket();
+            if (!lastMeasurementReceivedAt) {
+              lastMeasurementReceivedAt = Date.now();
+            } else if (Date.now() - lastMeasurementReceivedAt > 1500) {
+              $('measurementState').textContent = status.adsAvailable
+                ? 'Measurement stream stalled · waiting for new samples'
+                : `ADS1115 unavailable: ${status.adsError || 'waiting for reconnection'}`;
+            }
+          }
           else disconnectMeasurementSocket();
         }
       } catch (error) {

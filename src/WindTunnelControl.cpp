@@ -32,6 +32,7 @@ WindTunnelControlStatus controlStatus = {
     25.0f, NAN, NAN, 0, false, false,
     false, false, false, false, false, false, false, NAN};
 uint32_t controlStartedAt = 0;
+uint32_t lastDacReconnectAttemptAt = 0;
 SemaphoreHandle_t dacMutex = nullptr;
 TwoWire dacWire(1);
 DFRobot_GP8403 dac(&dacWire, Config::DacI2cAddress);
@@ -426,14 +427,22 @@ bool updateWindTunnelTargetSpeedDuringTest(float mph, const char **error) {
     return false;
   }
   const bool updatePhysicalOutput = Config::TunnelHardwareControlEnabled;
-  const bool dacConnected = controlStatus.dacConnected;
+  bool dacConnected = controlStatus.dacConnected;
   portEXIT_CRITICAL(&controlMux);
 
-  if (updatePhysicalOutput && (!dacConnected || !setDACVoltage(voltage))) {
-    if (error != nullptr) {
-      *error = "Could not update the physical tunnel output for the new target.";
+  if (updatePhysicalOutput) {
+    if (!dacConnected && millis() - lastDacReconnectAttemptAt >= 1000U) {
+      lastDacReconnectAttemptAt = millis();
+      dacConnected = initializeDAC();
     }
-    return false;
+    if (!dacConnected || !setDACVoltage(voltage)) {
+      if (error != nullptr) {
+        *error = dacConnected
+                     ? "Could not update the physical tunnel output; retrying."
+                     : "DAC reconnection is pending; retrying the target command.";
+      }
+      return false;
+    }
   }
 
   portENTER_CRITICAL(&controlMux);

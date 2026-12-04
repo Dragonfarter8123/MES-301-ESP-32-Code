@@ -165,18 +165,20 @@ missing or the curve calculation is invalid. Both measurement groups are
 entirely hidden when the checkbox is off. The Overview card has an independent
 force-unit selector for grams-force, newtons, or pounds-force. These display
 choices do not change calibration data or test calculations.
-The **Run Test** page shows calibrated force on each live sample, regardless
-of whether the test is currently steady. It replaces the filtered ADC counts
-and amplifier-output display with inferred amplifier-input voltage and charts
-that inferred voltage over time. The separate steady-state value is populated
-only after the stability condition is met. Run Test also shows the current
-windspeed and increment progress, with a control to skip the current speed
-increment.
+The **Run Test** page shows a trailing one-second average of calibrated force
+for each enabled channel, whether or not that channel is currently steady.
+Lift and drag steady-state calculations are independent; an unchecked channel
+is excluded from force and stability calculations and its sample fields are
+blank in the CSV. The steady-state display retains the most recently achieved
+value while the channel is waiting to stabilize at a new speed. Run Test also
+shows the current windspeed and increment progress, with a control to skip the
+current speed increment.
 Test CSV downloads use one header and one row per sample. Each row repeats
 test setup values—including the selected calibration mode—and includes raw
 and filtered ADC counts, raw and filtered amplifier-output voltages,
 calibrated lift/drag force in Newtons (blank when calibration is unavailable),
 display units, configured excitation, channels, and commanded speed setpoint.
+Fields for disabled channels are blank.
 The CSV has columns, not multiple worksheets, and does not claim a measured
 airflow speed.
 `run_complete` and `sample_buffer_truncated` flag an in-progress export or

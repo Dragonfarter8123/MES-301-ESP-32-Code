@@ -33,6 +33,8 @@ struct TestSettings {
   uint16_t movingAverageWindowMs = Config::DefaultMovingAverageWindowMs;
   uint32_t steadyStateHoldSeconds = Config::DefaultSteadyStateHoldSeconds;
   uint16_t sampleRateHz = 20;
+  bool showLift = true;
+  bool showDrag = true;
   String team;
   String airfoil = "NACA 4424";
   String calibrationMode = "standard";
@@ -71,7 +73,10 @@ struct TestSample {
   float dragFilteredVolts;
   float liftNewtons;
   float dragNewtons;
-  bool calibrationLoaded;
+  bool liftEnabled;
+  bool dragEnabled;
+  bool liftCalibrated;
+  bool dragCalibrated;
 };
 
 struct CsvStreamState {
@@ -95,6 +100,7 @@ constexpr size_t MaxTeams = 20;
 constexpr size_t MaxTeamNameLength = 32;
 constexpr size_t MaxCalibrationPoints = 51;
 constexpr size_t MaxMovingAverageSamples = 500;
+constexpr size_t MaxOneSecondSamples = Config::MaxLoggingSampleRateHz;
 constexpr size_t MaxCalibrationBackupBytes = 262144;
 
 struct CalibrationImportRequestBody {
@@ -138,33 +144,99 @@ bool spiffsMounted = false;
 String pendingMeasurementBatch;
 uint8_t pendingMeasurementCount = 0;
 uint32_t measurementBatchStartedAt = 0;
-float liftStabilityValues[MaxMovingAverageSamples] = {};
-float dragStabilityValues[MaxMovingAverageSamples] = {};
-size_t stabilityNext = 0;
-size_t stabilityCount = 0;
-float liftStabilitySum = 0.0f;
-float dragStabilitySum = 0.0f;
-uint32_t steadyStateStartedAt = 0;
-bool steadyStateTimerRunning = false;
+uint32_t lastMeasurementHeartbeatAt = 0;
+String testControlError;
 bool steadyStateAchieved = false;
+bool measurementStreamStale = false;
 bool testCompleted = false;
 constexpr uint8_t MaxMeasurementBatchSize = 10;
 constexpr uint32_t MeasurementBatchIntervalMs = 250;
+constexpr uint32_t MeasurementHeartbeatIntervalMs = 500;
 
-void resetSteadyStateTracking() {
-  memset(liftStabilityValues, 0, sizeof(liftStabilityValues));
-  memset(dragStabilityValues, 0, sizeof(dragStabilityValues));
-  stabilityNext = 0;
-  stabilityCount = 0;
-  liftStabilitySum = 0.0f;
-  dragStabilitySum = 0.0f;
-  steadyStateStartedAt = 0;
-  steadyStateTimerRunning = false;
-  steadyStateAchieved = false;
+struct ChannelSteadyState {
+  float stabilityValues[MaxMovingAverageSamples] = {};
+  size_t stabilityNext = 0;
+  size_t stabilityCount = 0;
+  double stabilitySum = 0.0;
+  uint32_t stableStartedAt = 0;
+  bool stableTimerRunning = false;
+  bool stable = false;
+  float lastSteadyValue = NAN;
+  bool hasLastSteadyValue = false;
+  float displayValues[MaxOneSecondSamples] = {};
+  size_t displayNext = 0;
+  size_t displayCount = 0;
+  double displaySum = 0.0;
+  float oneSecondAverage = NAN;
+};
+
+ChannelSteadyState liftSteadyState;
+ChannelSteadyState dragSteadyState;
+
+void resetSteadyStateWindow(ChannelSteadyState &channel) {
+  memset(channel.stabilityValues, 0, sizeof(channel.stabilityValues));
+  channel.stabilityNext = 0;
+  channel.stabilityCount = 0;
+  channel.stabilitySum = 0.0;
+  channel.stableStartedAt = 0;
+  channel.stableTimerRunning = false;
+  channel.stable = false;
 }
 
-bool updateSteadyState(float lift, float drag, const TestSettings &current,
-                       uint32_t now) {
+void resetChannelDisplayAverage(ChannelSteadyState &channel) {
+  memset(channel.displayValues, 0, sizeof(channel.displayValues));
+  channel.displayNext = 0;
+  channel.displayCount = 0;
+  channel.displaySum = 0.0;
+  channel.oneSecondAverage = NAN;
+}
+
+void resetSteadyStateTracking(bool clearLastAchieved = false,
+                              bool resetDisplayAverages = true) {
+  measurementStreamStale = false;
+  resetSteadyStateWindow(liftSteadyState);
+  resetSteadyStateWindow(dragSteadyState);
+  if (resetDisplayAverages) {
+    resetChannelDisplayAverage(liftSteadyState);
+    resetChannelDisplayAverage(dragSteadyState);
+  }
+  if (clearLastAchieved) {
+    liftSteadyState.lastSteadyValue = NAN;
+    liftSteadyState.hasLastSteadyValue = false;
+    dragSteadyState.lastSteadyValue = NAN;
+    dragSteadyState.hasLastSteadyValue = false;
+  }
+  steadyStateAchieved =
+      !settings.showLift && !settings.showDrag;
+}
+
+float updateOneSecondAverage(ChannelSteadyState &channel, float value,
+                             uint16_t sampleRateHz) {
+  if (!isfinite(value) || sampleRateHz == 0) {
+    resetChannelDisplayAverage(channel);
+    return NAN;
+  }
+  const size_t windowSamples =
+      min(MaxOneSecondSamples, static_cast<size_t>(sampleRateHz));
+  if (channel.displayCount == windowSamples) {
+    channel.displaySum -= channel.displayValues[channel.displayNext];
+  } else {
+    ++channel.displayCount;
+  }
+  channel.displayValues[channel.displayNext] = value;
+  channel.displaySum += value;
+  channel.displayNext = (channel.displayNext + 1) % windowSamples;
+  channel.oneSecondAverage =
+      static_cast<float>(channel.displaySum / channel.displayCount);
+  return channel.oneSecondAverage;
+}
+
+bool updateSteadyStateChannel(ChannelSteadyState &channel, float value,
+                              const TestSettings &current, uint32_t now) {
+  if (!isfinite(value)) {
+    resetSteadyStateWindow(channel);
+    return false;
+  }
   const size_t windowSamples = min(
       MaxMovingAverageSamples,
       max(static_cast<size_t>(1),
@@ -172,25 +244,22 @@ bool updateSteadyState(float lift, float drag, const TestSettings &current,
                current.sampleRateHz +
            999) /
               1000));
-  if (stabilityCount == windowSamples) {
-    liftStabilitySum -= liftStabilityValues[stabilityNext];
-    dragStabilitySum -= dragStabilityValues[stabilityNext];
+  if (channel.stabilityCount == windowSamples) {
+    channel.stabilitySum -= channel.stabilityValues[channel.stabilityNext];
   } else {
-    ++stabilityCount;
+    ++channel.stabilityCount;
   }
-  liftStabilityValues[stabilityNext] = lift;
-  dragStabilityValues[stabilityNext] = drag;
-  liftStabilitySum += lift;
-  dragStabilitySum += drag;
-  stabilityNext = (stabilityNext + 1) % windowSamples;
+  channel.stabilityValues[channel.stabilityNext] = value;
+  channel.stabilitySum += value;
+  channel.stabilityNext = (channel.stabilityNext + 1) % windowSamples;
 
-  if (stabilityCount < windowSamples) {
-    steadyStateTimerRunning = false;
-    steadyStateAchieved = false;
+  if (channel.stabilityCount < windowSamples) {
+    channel.stableTimerRunning = false;
+    channel.stableStartedAt = 0;
+    channel.stable = false;
     return false;
   }
-  const float liftAverage = liftStabilitySum / stabilityCount;
-  const float dragAverage = dragStabilitySum / stabilityCount;
+  const double movingAverage = channel.stabilitySum / channel.stabilityCount;
   const uint32_t subWindowMs =
       current.movingAverageWindowMs <=
               Config::DefaultSteadyStateSubWindowMs
@@ -201,48 +270,64 @@ bool updateSteadyState(float lift, float drag, const TestSettings &current,
       max(static_cast<size_t>(1),
           (static_cast<size_t>(subWindowMs) * current.sampleRateHz + 999) /
               1000));
-  float liftSubWindowSum = 0.0f;
-  float dragSubWindowSum = 0.0f;
+  double subWindowSum = 0.0;
   for (size_t i = 0; i < subWindowSamples; ++i) {
-    const size_t sampleIndex = (stabilityNext + i) % windowSamples;
-    liftSubWindowSum += liftStabilityValues[sampleIndex];
-    dragSubWindowSum += dragStabilityValues[sampleIndex];
+    const size_t sampleIndex = (channel.stabilityNext + i) % windowSamples;
+    subWindowSum += channel.stabilityValues[sampleIndex];
   }
   bool withinError = true;
   const size_t subWindowCount = windowSamples - subWindowSamples + 1;
   for (size_t offset = 0; offset < subWindowCount; ++offset) {
-    if (fabsf(liftSubWindowSum / subWindowSamples - liftAverage) >
-            current.steadyStateErrorNewtons ||
-        fabsf(dragSubWindowSum / subWindowSamples - dragAverage) >
-            current.steadyStateErrorNewtons) {
+    if (fabs(subWindowSum / subWindowSamples - movingAverage) >
+        current.steadyStateErrorNewtons) {
       withinError = false;
       break;
     }
     if (offset + 1 < subWindowCount) {
-      const size_t outgoingIndex = (stabilityNext + offset) % windowSamples;
+      const size_t outgoingIndex =
+          (channel.stabilityNext + offset) % windowSamples;
       const size_t incomingIndex =
-          (stabilityNext + offset + subWindowSamples) % windowSamples;
-      liftSubWindowSum +=
-          liftStabilityValues[incomingIndex] -
-          liftStabilityValues[outgoingIndex];
-      dragSubWindowSum +=
-          dragStabilityValues[incomingIndex] -
-          dragStabilityValues[outgoingIndex];
+          (channel.stabilityNext + offset + subWindowSamples) %
+          windowSamples;
+      subWindowSum += channel.stabilityValues[incomingIndex] -
+                      channel.stabilityValues[outgoingIndex];
     }
   }
   if (!withinError) {
-    steadyStateTimerRunning = false;
-    steadyStateStartedAt = 0;
-    steadyStateAchieved = false;
+    channel.stableTimerRunning = false;
+    channel.stableStartedAt = 0;
+    channel.stable = false;
     return false;
   }
-  if (!steadyStateTimerRunning) {
-    steadyStateTimerRunning = true;
-    steadyStateStartedAt = now;
+  if (!channel.stableTimerRunning) {
+    channel.stableTimerRunning = true;
+    channel.stableStartedAt = now;
   }
+  if (!channel.stable &&
+      now - channel.stableStartedAt >= current.steadyStateHoldSeconds * 1000U) {
+    channel.stable = true;
+    channel.lastSteadyValue = static_cast<float>(movingAverage);
+    channel.hasLastSteadyValue = true;
+  }
+  return channel.stable;
+}
+
+void updateOverallSteadyState(const TestSettings &current) {
   steadyStateAchieved =
-      now - steadyStateStartedAt >= current.steadyStateHoldSeconds * 1000U;
-  return steadyStateAchieved;
+      (!current.showLift || liftSteadyState.stable) &&
+      (!current.showDrag || dragSteadyState.stable);
+}
+
+void queueMeasurement(JsonDocument &measurement) {
+  if (pendingMeasurementCount >= MaxMeasurementBatchSize) return;
+  if (pendingMeasurementCount == 0) {
+    pendingMeasurementBatch = "";
+    measurementBatchStartedAt = millis();
+  } else {
+    pendingMeasurementBatch += ',';
+  }
+  serializeJson(measurement, pendingMeasurementBatch);
+  ++pendingMeasurementCount;
 }
 
 uint32_t totalTestSteps(const TestSettings &current) {
@@ -810,6 +895,49 @@ void handleRealtimeInputSocketEvent(AsyncWebSocket *,
   unlockState();
 }
 
+void handleMeasurementSocketEvent(AsyncWebSocket *,
+                                  AsyncWebSocketClient *,
+                                  AwsEventType type, void *arg,
+                                  uint8_t *data, size_t length) {
+  if (type != WS_EVT_DATA || arg == nullptr || length > 128) return;
+  const auto *frame = static_cast<AwsFrameInfo *>(arg);
+  if (frame->message_opcode != WS_TEXT || !frame->final ||
+      frame->index != 0 || frame->len != length) {
+    return;
+  }
+  JsonDocument document;
+  if (deserializeJson(document, data, length) ||
+      !document["showLift"].is<bool>() ||
+      !document["showDrag"].is<bool>()) {
+    return;
+  }
+  if (!lockState()) return;
+  if (testRunning) {
+    const bool showLift = document["showLift"].as<bool>();
+    const bool showDrag = document["showDrag"].as<bool>();
+    if (showLift != settings.showLift) {
+      settings.showLift = showLift;
+      resetSteadyStateWindow(liftSteadyState);
+      resetChannelDisplayAverage(liftSteadyState);
+      if (!showLift) {
+        liftSteadyState.lastSteadyValue = NAN;
+        liftSteadyState.hasLastSteadyValue = false;
+      }
+    }
+    if (showDrag != settings.showDrag) {
+      settings.showDrag = showDrag;
+      resetSteadyStateWindow(dragSteadyState);
+      resetChannelDisplayAverage(dragSteadyState);
+      if (!showDrag) {
+        dragSteadyState.lastSteadyValue = NAN;
+        dragSteadyState.hasLastSteadyValue = false;
+      }
+    }
+    updateOverallSteadyState(settings);
+  }
+  unlockState();
+}
+
 void sendJson(AsyncWebServerRequest *request, int status,
               JsonDocument &document) {
   String body;
@@ -1004,6 +1132,8 @@ bool validStartSettings(JsonDocument &document, TestSettings &result) {
   result.steadyStateHoldSeconds =
       static_cast<uint32_t>(steadyStateHoldInput);
   result.sampleRateHz = static_cast<uint16_t>(sampleRateInput);
+  result.showLift = document["showLift"] | true;
+  result.showDrag = document["showDrag"] | true;
   result.team = team;
   result.airfoil = airfoil;
   result.units = units;
@@ -1074,7 +1204,9 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   settings = requested;
   testSamples.clear();
   testSamplesTruncated = false;
-  resetSteadyStateTracking();
+  resetSteadyStateTracking(true);
+  testControlError = "";
+  lastMeasurementHeartbeatAt = 0;
   testRunning = true;
   testCompleted = false;
   testStartedAt = millis();
@@ -1089,6 +1221,7 @@ void handleStartBody(AsyncWebServerRequest *request, uint8_t *body,
   response["stabilizationSeconds"] = requested.stabilizationSeconds;
   response["tunnelSettleSeconds"] = requested.tunnelSettleSeconds;
   response["setpoint"] = requested.setpointMph;
+  response["controlError"] = "";
   addTunnelStatus(response);
   sendJson(request, 200, response);
 }
@@ -1140,6 +1273,7 @@ void handleStop(AsyncWebServerRequest *request) {
   }
   testRunning = false;
   testCompleted = false;
+  testControlError = "";
   const TestSettings current = settings;
   const bool hasData = !testSamples.empty();
   unlockState();
@@ -1168,17 +1302,25 @@ void handleSkipIncrement(AsyncWebServerRequest *request) {
 
   const char *advanceError = nullptr;
   const AdvanceResult advance = advanceTestSpeed(&advanceError);
-  if (advance != AdvanceResult::Advanced) {
+  if (advance == AdvanceResult::Finished) {
     testRunning = false;
-    testCompleted = advance == AdvanceResult::Finished;
+    testCompleted = true;
+    testControlError = "";
+  } else if (advance == AdvanceResult::Failed) {
+    testControlError =
+        advanceError != nullptr ? advanceError
+                                : "DAC speed command failed; retrying.";
+  } else {
+    testControlError = "";
   }
   const TestSettings current = settings;
   const bool running = testRunning;
   const bool completed = testCompleted;
   const bool hasData = !testSamples.empty();
+  const String controlError = testControlError;
   unlockState();
 
-  if (advance != AdvanceResult::Advanced) {
+  if (advance == AdvanceResult::Finished) {
     const char *stopError = nullptr;
     if (!stopWindTunnelControl(&stopError)) {
       sendError(request, 503,
@@ -1196,6 +1338,7 @@ void handleSkipIncrement(AsyncWebServerRequest *request) {
 
   JsonDocument response;
   addTestProgress(response, current, running, hasData, completed);
+  response["controlError"] = controlError;
   sendJson(request, 200, response);
 }
 
@@ -2252,6 +2395,7 @@ void handleStatus(AsyncWebServerRequest *request) {
   bool stable = false;
   bool completed = false;
   bool hasData = false;
+  String controlError;
   TestSettings current;
   String selectedTeam;
   String selectedObject;
@@ -2265,6 +2409,7 @@ void handleStatus(AsyncWebServerRequest *request) {
   stable = steadyStateAchieved;
   completed = testCompleted;
   hasData = !testSamples.empty();
+  controlError = testControlError;
   selectedTeam = currentTeam;
   selectedObject = running ? current.airfoil : requestedObject;
   const TeamRecord *team = findTeam(currentTeam);
@@ -2286,6 +2431,7 @@ void handleStatus(AsyncWebServerRequest *request) {
   const MeasurementValues values = getMeasurementValues();
   response["measurementsReady"] = isAdsConnected() && values.hasSample;
   addTestProgress(response, current, running, hasData, completed);
+  response["controlError"] = controlError;
   response["tunnelStatus"] = running ? "Running" : "No active test";
   response["calibrationLoaded"] = teamCalibrationLoaded;
   response["forceCalibrationReady"] = teamForceCalibrationReady;
@@ -2302,6 +2448,8 @@ void handleStatus(AsyncWebServerRequest *request) {
   response["steadyStateHoldSeconds"] = current.steadyStateHoldSeconds;
   response["steadyState"] = running && stable;
   response["sampleRate"] = current.sampleRateHz;
+  response["showLift"] = current.showLift;
+  response["showDrag"] = current.showDrag;
   response["team"] = running ? current.team : selectedTeam;
   response["object"] = selectedObject;
   response["units"] = current.units;
@@ -2391,23 +2539,45 @@ void handleExport(AsyncWebServerRequest *request) {
             appendValue(String(test.movingAverageWindowMs));
             appendValue(String(test.steadyStateHoldSeconds));
             appendValue(String(test.sampleRateHz));
-            appendValue(String(sample.liftAdcRaw, 2));
-            appendValue(String(sample.dragAdcRaw, 2));
-            appendValue(String(sample.liftAdcVolts, 6));
-            appendValue(String(sample.dragAdcVolts, 6));
-            appendValue(String(sample.liftFilteredCounts, 2));
-            appendValue(String(sample.dragFilteredCounts, 2));
-            appendValue(String(sample.liftFilteredVolts, 6));
-            appendValue(String(sample.dragFilteredVolts, 6));
-            if (sample.calibrationLoaded) {
+            appendValue(sample.liftEnabled
+                            ? String(sample.liftAdcRaw, 2)
+                            : String(""));
+            appendValue(sample.dragEnabled
+                            ? String(sample.dragAdcRaw, 2)
+                            : String(""));
+            appendValue(sample.liftEnabled
+                            ? String(sample.liftAdcVolts, 6)
+                            : String(""));
+            appendValue(sample.dragEnabled
+                            ? String(sample.dragAdcVolts, 6)
+                            : String(""));
+            appendValue(sample.liftEnabled
+                            ? String(sample.liftFilteredCounts, 2)
+                            : String(""));
+            appendValue(sample.dragEnabled
+                            ? String(sample.dragFilteredCounts, 2)
+                            : String(""));
+            appendValue(sample.liftEnabled
+                            ? String(sample.liftFilteredVolts, 6)
+                            : String(""));
+            appendValue(sample.dragEnabled
+                            ? String(sample.dragFilteredVolts, 6)
+                            : String(""));
+            if (sample.liftEnabled && sample.liftCalibrated) {
               appendValue(String(sample.liftNewtons, 6));
-              appendValue(String(sample.dragNewtons, 6));
-              appendValue("true");
             } else {
               appendValue("");
-              appendValue("");
-              appendValue("false");
             }
+            if (sample.dragEnabled && sample.dragCalibrated) {
+              appendValue(String(sample.dragNewtons, 6));
+            } else {
+              appendValue("");
+            }
+            const bool calibrationLoaded =
+                (sample.liftEnabled || sample.dragEnabled) &&
+                (!sample.liftEnabled || sample.liftCalibrated) &&
+                (!sample.dragEnabled || sample.dragCalibrated);
+            appendValue(calibrationLoaded ? "true" : "false");
             appendValue(String(sample.setpointMph, 1));
             appendValue(stream->testRunning ? "false" : "true");
             appendValue(stream->sampleLimitReached ? "true" : "false");
@@ -2450,6 +2620,7 @@ void configureRoutes() {
   server.on("/api/status", HTTP_GET, handleStatus);
   measurementSocket.enable(true);
   measurementSocket.cleanupClients();
+  measurementSocket.onEvent(handleMeasurementSocketEvent);
   server.addHandler(&measurementSocket);
   realtimeInputSocket.enable(true);
   realtimeInputSocket.cleanupClients();
@@ -2551,6 +2722,22 @@ void updateWebServer() {
     return;
   }
 
+  const bool activeChannels = settings.showLift || settings.showDrag;
+  const uint32_t maxSampleAgeMs =
+      max(1000U, (3000U + settings.sampleRateHz - 1U) /
+                     settings.sampleRateHz);
+  const bool sampleStreamStale =
+      activeChannels &&
+      (!values.hasSample || millis() - lastSampleAt > maxSampleAgeMs);
+  if (sampleStreamStale && !measurementStreamStale) {
+    if (settings.showLift) resetSteadyStateWindow(liftSteadyState);
+    if (settings.showDrag) resetSteadyStateWindow(dragSteadyState);
+    measurementStreamStale = true;
+    updateOverallSteadyState(settings);
+  } else if (!sampleStreamStale) {
+    measurementStreamStale = false;
+  }
+
   const uint32_t speedElapsedMs = millis() - speedStepStartedAt;
   const bool tunnelSettleComplete =
       speedElapsedMs >= settings.tunnelSettleSeconds * 1000U;
@@ -2560,10 +2747,16 @@ void updateWebServer() {
   if (testRunning && tunnelSettleComplete &&
       (steadyStateAchieved || steadyStateTimeoutReached)) {
     const AdvanceResult advance = advanceTestSpeed(&stopError);
-    if (advance != AdvanceResult::Advanced) {
+    if (advance == AdvanceResult::Finished) {
       testRunning = false;
-      testCompleted = advance == AdvanceResult::Finished;
+      testCompleted = true;
       stopTunnel = true;
+      testControlError = "";
+    } else if (advance == AdvanceResult::Failed) {
+      testControlError =
+          stopError != nullptr ? stopError : "DAC speed command failed; retrying.";
+    } else {
+      testControlError = "";
     }
   }
 
@@ -2574,49 +2767,87 @@ void updateWebServer() {
     lastLoggedSequence = values.sequence;
     lastSampleAt = millis();
     const TeamRecord *team = findTeam(settings.team);
-    const float lift =
-        team != nullptr
+    const bool liftEnabled = settings.showLift;
+    const bool dragEnabled = settings.showDrag;
+    const float liftInstant =
+        liftEnabled && team != nullptr
             ? calibratedForceNewtons(team, settings.airfoil, values.liftVolts,
                                      true)
             : NAN;
-    const float drag =
-        team != nullptr
+    const float dragInstant =
+        dragEnabled && team != nullptr
             ? calibratedForceNewtons(team, settings.airfoil, values.dragVolts,
                                      false)
             : NAN;
-    const bool calibrated = isfinite(lift) && isfinite(drag);
+    const bool liftCalibrated = isfinite(liftInstant);
+    const bool dragCalibrated = isfinite(dragInstant);
+    const float lift =
+        liftCalibrated
+            ? updateOneSecondAverage(liftSteadyState, liftInstant,
+                                     settings.sampleRateHz)
+            : NAN;
+    const float drag =
+        dragCalibrated
+            ? updateOneSecondAverage(dragSteadyState, dragInstant,
+                                     settings.sampleRateHz)
+            : NAN;
+    const bool calibrated =
+        (liftEnabled || dragEnabled) &&
+        (!liftEnabled || liftCalibrated) &&
+        (!dragEnabled || dragCalibrated);
     float liftAmplifierInputVolts = NAN;
     float dragAmplifierInputVolts = NAN;
-    const bool liftAmplifierInputAvailable =
+    const bool liftAmplifierInputAvailable = liftEnabled &&
         amplifierInputVoltageFromAdc(values.liftVolts, true,
                                      liftAmplifierInputVolts);
-    const bool dragAmplifierInputAvailable =
+    const bool dragAmplifierInputAvailable = dragEnabled &&
         amplifierInputVoltageFromAdc(values.dragVolts, false,
                                      dragAmplifierInputVolts);
     const uint32_t sampleTime = millis();
     const bool settling =
         sampleTime - speedStepStartedAt < settings.tunnelSettleSeconds * 1000U;
-    if (calibrated && !settling) {
-      updateSteadyState(lift, drag, settings, millis());
-    } else {
-      resetSteadyStateTracking();
+    if (liftEnabled) {
+      if (!liftCalibrated) {
+        resetSteadyStateWindow(liftSteadyState);
+        resetChannelDisplayAverage(liftSteadyState);
+      } else if (settling) {
+        resetSteadyStateWindow(liftSteadyState);
+      } else {
+        updateSteadyStateChannel(liftSteadyState, liftInstant, settings,
+                                 sampleTime);
+      }
     }
+    if (dragEnabled) {
+      if (!dragCalibrated) {
+        resetSteadyStateWindow(dragSteadyState);
+        resetChannelDisplayAverage(dragSteadyState);
+      } else if (settling) {
+        resetSteadyStateWindow(dragSteadyState);
+      } else {
+        updateSteadyStateChannel(dragSteadyState, dragInstant, settings,
+                                 sampleTime);
+      }
+    }
+    updateOverallSteadyState(settings);
     const bool steadyState = steadyStateAchieved;
     if (testSamples.size() < Config::MaxCsvSamples) {
       testSamples.push_back(
           {lastSampleAt - testStartedAt,
            settings.setpointMph,
-           values.liftAdcRaw,
-           values.dragAdcRaw,
-           values.liftAdcVolts,
-           values.dragAdcVolts,
-           values.liftRaw,
-           values.dragRaw,
-           values.liftVolts,
-           values.dragVolts,
+           liftEnabled ? static_cast<float>(values.liftAdcRaw) : NAN,
+           dragEnabled ? static_cast<float>(values.dragAdcRaw) : NAN,
+           liftEnabled ? values.liftAdcVolts : NAN,
+           dragEnabled ? values.dragAdcVolts : NAN,
+           liftEnabled ? values.liftRaw : NAN,
+           dragEnabled ? values.dragRaw : NAN,
+           liftEnabled ? values.liftVolts : NAN,
+           dragEnabled ? values.dragVolts : NAN,
            lift,
            drag,
-           calibrated});
+           liftEnabled,
+           dragEnabled,
+           liftCalibrated,
+           dragCalibrated});
     } else {
       testSamplesTruncated = true;
     }
@@ -2624,7 +2855,10 @@ void updateWebServer() {
     if (measurementSocket.count() > 0) {
       JsonDocument measurement;
       addTestProgress(measurement, settings, true, true, false);
-      measurement["adsAvailable"] = true;
+      measurement["controlError"] = testControlError;
+      measurement["adsAvailable"] = isAdsConnected();
+      measurement["adsError"] = getAdsError();
+      measurement["sampleAgeMs"] = 0;
       measurement["speed"] = settings.setpointMph;
       measurement["steadyState"] = steadyState;
       measurement["settling"] = settling;
@@ -2634,10 +2868,20 @@ void updateWebServer() {
                  (sampleTime - speedStepStartedAt)) /
                     1000.0f
               : 0.0f;
-      measurement["liftRaw"] = values.liftRaw;
-      measurement["dragRaw"] = values.dragRaw;
-      measurement["liftVolts"] = values.liftVolts;
-      measurement["dragVolts"] = values.dragVolts;
+      if (liftEnabled) {
+        measurement["liftRaw"] = values.liftRaw;
+        measurement["liftVolts"] = values.liftVolts;
+      } else {
+        measurement["liftRaw"] = nullptr;
+        measurement["liftVolts"] = nullptr;
+      }
+      if (dragEnabled) {
+        measurement["dragRaw"] = values.dragRaw;
+        measurement["dragVolts"] = values.dragVolts;
+      } else {
+        measurement["dragRaw"] = nullptr;
+        measurement["dragVolts"] = nullptr;
+      }
       if (liftAmplifierInputAvailable) {
         measurement["liftAmplifierInputVolts"] = liftAmplifierInputVolts;
       } else {
@@ -2649,30 +2893,63 @@ void updateWebServer() {
         measurement["dragAmplifierInputVolts"] = nullptr;
       }
       measurement["sampleSequence"] = values.sequence;
-      if (calibrated) {
+      if (liftEnabled && liftCalibrated) {
         measurement["lift"] = lift;
-        measurement["drag"] = drag;
       } else {
         measurement["lift"] = nullptr;
+      }
+      if (dragEnabled && dragCalibrated) {
+        measurement["drag"] = drag;
+      } else {
         measurement["drag"] = nullptr;
       }
-      if (calibrated && steadyState) {
-        measurement["steadyStateLift"] = lift;
-        measurement["steadyStateDrag"] = drag;
+      if (liftEnabled && liftSteadyState.hasLastSteadyValue) {
+        measurement["steadyStateLift"] =
+            liftSteadyState.lastSteadyValue;
       } else {
         measurement["steadyStateLift"] = nullptr;
+      }
+      if (dragEnabled && dragSteadyState.hasLastSteadyValue) {
+        measurement["steadyStateDrag"] =
+            dragSteadyState.lastSteadyValue;
+      } else {
         measurement["steadyStateDrag"] = nullptr;
       }
       measurement["calibrationLoaded"] = calibrated;
-      if (pendingMeasurementCount == 0) {
-        pendingMeasurementBatch = "";
-        measurementBatchStartedAt = millis();
-      } else {
-        pendingMeasurementBatch += ',';
-      }
-      serializeJson(measurement, pendingMeasurementBatch);
-      ++pendingMeasurementCount;
+      queueMeasurement(measurement);
     }
+  }
+  if (testRunning && measurementSocket.count() > 0 &&
+      millis() - lastMeasurementHeartbeatAt >=
+          MeasurementHeartbeatIntervalMs) {
+    lastMeasurementHeartbeatAt = millis();
+    JsonDocument heartbeat;
+    addTestProgress(heartbeat, settings, true, !testSamples.empty(), false);
+    heartbeat["controlError"] = testControlError;
+    heartbeat["adsAvailable"] = isAdsConnected();
+    heartbeat["adsError"] = getAdsError();
+    heartbeat["sampleAgeMs"] =
+        values.hasSample ? millis() - lastSampleAt : millis() - testStartedAt;
+    heartbeat["sampleSequence"] = values.sequence;
+    heartbeat["liftRaw"] = nullptr;
+    heartbeat["dragRaw"] = nullptr;
+    heartbeat["lift"] = nullptr;
+    heartbeat["drag"] = nullptr;
+    if (settings.showLift && liftSteadyState.hasLastSteadyValue) {
+      heartbeat["steadyStateLift"] = liftSteadyState.lastSteadyValue;
+    } else {
+      heartbeat["steadyStateLift"] = nullptr;
+    }
+    if (settings.showDrag && dragSteadyState.hasLastSteadyValue) {
+      heartbeat["steadyStateDrag"] = dragSteadyState.lastSteadyValue;
+    } else {
+      heartbeat["steadyStateDrag"] = nullptr;
+    }
+    heartbeat["steadyState"] = steadyStateAchieved;
+    heartbeat["settling"] =
+        millis() - speedStepStartedAt <
+        settings.tunnelSettleSeconds * 1000U;
+    queueMeasurement(heartbeat);
   }
   unlockState();
 
@@ -2690,9 +2967,9 @@ void updateWebServer() {
     batch += ']';
     if (measurementSocket.availableForWriteAll()) {
       measurementSocket.textAll(batch);
+      pendingMeasurementBatch = "";
+      pendingMeasurementCount = 0;
     }
-    pendingMeasurementBatch = "";
-    pendingMeasurementCount = 0;
   }
   if (stopTunnel) {
     const char *error = nullptr;
